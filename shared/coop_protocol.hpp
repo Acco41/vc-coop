@@ -4,11 +4,19 @@
 // Every message: "VCC1" + u8 type + payload (little endian).
 #pragma once
 #include <cstdint>
+#include <string>
 
 namespace coop_protocol {
 
 inline constexpr char MAGIC[4] = {'V', 'C', 'C', '1'};
 inline constexpr uint32_t VERSION = 4;
+
+// A whole message: MAGIC + type + payload.
+inline std::string frame(uint8_t type, const std::string& payload) {
+    std::string msg(MAGIC, 4);
+    msg += char(type);
+    return msg += payload;
+}
 
 enum Type : uint8_t {
     HELLO = 1,       // server -> client, no payload: are you a coop client?

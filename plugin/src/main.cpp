@@ -214,9 +214,7 @@ uint8_t on_request_spawn(int32_t id) {
 // ---- coop client channel (shared/coop_protocol.hpp) ----------------------
 
 void send_to_client(int32_t id, coop_protocol::Type type, const std::string& payload = {}) {
-    std::string msg(coop_protocol::MAGIC, 4);
-    msg += char(type);
-    msg += payload;
+    const std::string msg = coop_protocol::frame(type, payload);
     vc->SendClientScriptData(id, msg.data(), msg.size());
 }
 
@@ -460,7 +458,10 @@ void on_client_script_data(int32_t id, const uint8_t* data, size_t size) {
 void on_spawn(int32_t id) {
     float x, y, z;
     vc->GetPlayerPosition(id, &x, &y, &z);
-    coop::log("[coop] spawn %d at (%.2f, %.2f, %.2f)", id, x, y, z);
+    // Measurement (2026-10-01: the players could not hurt each other): VC:MP
+    // blocks hits within one team unless friendly fire is on.
+    coop::log("[coop] spawn %d at (%.2f, %.2f, %.2f), team %d, friendly fire %d", id, x, y, z, vc->GetPlayerTeam(id),
+              vc->GetServerOption(vcmpServerOptionFriendlyFire));
     if (world) world->on_player_spawn(id);
     if (!coop_clients.count(id)) send_to_client(id, coop_protocol::HELLO);
 }
@@ -714,6 +715,8 @@ uint8_t on_command(int32_t id, const char* text) {
             {"weather", {"/weather 0-5 (leader): 0 sunny, 1 cloudy, 2 rain, 3 fog, 4 extra sunny, 5 hurricane."}},
             {"health", {"/health (leader): every spawned player's health to 100 (the story's cap)."}},
             {"armour", {"/armour (leader): every spawned player's armour to 100."}},
+            {"bust", {"/bust [ID] (leader): a cop spawns 8 units in front of player ID (default you) and tries",
+                      "to arrest him; the team gets 1 star at least. Needs /police on."}},
             {"clearpeds", {"/clearpeds (leader): deletes released script peds and ambient peds on every coop client.",
                            "A running mission's own peds and the players stay."}},
             {"v", {"/v MODEL: a vehicle of that model 5 units in front of you (debug)."}},
@@ -769,7 +772,7 @@ uint8_t on_command(int32_t id, const char* text) {
     // /v and /wep are everyone's (2026-09-29, design rule).
     static const std::set<std::string> LEADER_ONLY = {"addmoney", "ped", "pickup", "ambient", "savegame", "loadsave", "crowd",
                                                       "start", "startcutscene", "startstory", "restartstory", "setwanted", "tpall",
-                                                      "garage", "police", "rampage", "cleanup", "setup", "fail", "pass",
+                                                      "garage", "police", "rampage", "cleanup", "setup", "fail", "pass", "bust",
                                                       "warp", "time", "weather", "health", "armour", "clearpeds", "mission"};
     if (L >= 0 && id != L && LEADER_ONLY.count(word)) {
         vc->SendClientMessage(id, 0xFF8080FF, "Only the leader (player %d) can use /%s.", L, word);
@@ -785,7 +788,7 @@ uint8_t on_command(int32_t id, const char* text) {
             "Leader: /ambient on [MULT]|off /ped MODEL [MODE [WEAPON]] /crowd N [MODEL]",
             "Leader: /pickup MODEL TYPE [QTY [here]] /garage HANDLE TYPE /rampage 0-34 /cleanup",
             "Leader: /fail /pass /mission /warp [N|PLACE] /time HH [MM] /weather 0-5 /health /armour",
-            "Leader: /clearpeds",
+            "Leader: /clearpeds /bust [ID]",
             "Everyone (debug): /garages",
         };
         for (const char* line : LINES) vc->SendClientMessage(id, 0xFFFF00FF, "%s", line);
@@ -851,6 +854,7 @@ uint8_t on_command(int32_t id, const char* text) {
     if (world) {
         if (std::strcmp(word, "fail") == 0) return world->debug_fail(id), 1;
         if (std::strcmp(word, "clearpeds") == 0) return world->debug_clearpeds(id), 1;
+        if (std::strcmp(word, "bust") == 0) return world->debug_bust(id, words >= 2 ? std::atoi(name) : id), 1;
         if (std::strcmp(word, "objective") == 0) return world->debug_objective(id), 1;
         if (std::strcmp(word, "where") == 0) return world->debug_where(id), 1;
         if (std::strcmp(word, "warp") == 0) return world->debug_warp(id, rest), 1;

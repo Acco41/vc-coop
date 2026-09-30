@@ -34,6 +34,12 @@ namespace coop {
 // teleported half underground and fell through (spawn, clothes, cutscene ends).
 inline constexpr float PED_BASE = 1.0f;
 
+// Script handles. Server entities keep their id under a tag; our own records
+// (virtual chars, blips, car generators, spheres) count up from RECORD_BASE.
+inline constexpr int32_t VEHICLE_BASE = 0x10000, OBJECT_BASE = 0x20000, PICKUP_BASE = 0x30000;
+inline constexpr int32_t RECORD_BASE = 0x100000;
+inline constexpr int32_t PLAYER_CHAR = 0x7FFFFFF0;
+
 // Server console (PluginFuncs::LogMessage) plus server/coop_log.txt, which
 // bot test runs can read.
 void init_log(PluginFuncs* vc);
@@ -87,7 +93,6 @@ public:
     const std::set<int32_t>* coop_clients = nullptr;   // players with the coop client (main.cpp)
     std::function<void(int32_t)> vehicle_created;      // main.cpp: a story vehicle took this server id
     std::function<bool(int32_t)> is_ambient_car;       // main.cpp: a traffic car (GET_RANDOM_CAR_OF_TYPE_IN_AREA picks only these)
-    std::function<bool(int32_t, uint32_t)> ambient_drop_ok;   // main.cpp: (player, ambient key) -- may he send its PED_DROP? unset: yes
     int32_t create_vehicle(int32_t model, int32_t world, float x, float y, float z, float angle, int32_t c1, int32_t c2);
     bool debug_stay = false;   // /startcutscene NAME stay: ignore SET_PLAYER_COORDINATES until CLEAR_CUTSCENE
     void on_audio_status(int32_t player, const uint8_t* payload, size_t size);   // AUDIO_STATUS
@@ -101,6 +106,7 @@ public:
     // (or attacks) each client's own player; `car`: driving the nearest vehicle.
     void debug_ped(int32_t player, int32_t model, const std::string& mode, int32_t weapon = 0);
     void debug_crowd(int32_t player, int32_t count, int32_t model);
+    void debug_bust(int32_t asker, int32_t player);  // /bust [ID]: a street cop in that player's game, 1 star at least
     void ped_heartbeat(uint32_t now_ms);
     // /clienttest: checks the leader's coop client hooks (script ped creation,
     // blips, damage, IS_CHAR_DEAD, car blips) step by step, PASS/FAIL to
@@ -154,6 +160,12 @@ public:
     size_t missions_passed() const { return missions_passed_.size(); }
 
 private:
+    std::optional<bool> call_player(scm::Thread& t, const scm::Instruction& ins, int32_t L);   // World::call's domain handlers (world_*.cpp): nullopt = not theirs
+    std::optional<bool> call_entities(scm::Thread& t, const scm::Instruction& ins, int32_t L);
+    std::optional<bool> call_chars(scm::Thread& t, const scm::Instruction& ins, int32_t L);
+    std::optional<bool> call_hud(scm::Thread& t, const scm::Instruction& ins, int32_t L);
+    std::optional<bool> call_pickups(scm::Thread& t, const scm::Instruction& ins, int32_t L);
+    std::optional<bool> call_garages(scm::Thread& t, const scm::Instruction& ins, int32_t L);
     struct Zone {
         std::string name;
         float x1, y1, z1, x2, y2, z2;

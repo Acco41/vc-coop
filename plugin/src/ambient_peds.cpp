@@ -51,9 +51,7 @@ std::map<uint32_t, Ped> peds;
 uint32_t next_key = 1, seq = 0;
 
 void send(int32_t player, coop_protocol::Type type, const std::string& payload) {
-    std::string msg(coop_protocol::MAGIC, 4);
-    msg += char(type);
-    msg += payload;
+    const std::string msg = coop_protocol::frame(type, payload);
     vc->SendClientScriptData(player, msg.data(), msg.size());
 }
 

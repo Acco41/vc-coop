@@ -1859,6 +1859,9 @@ struct CreatedPed {
     DWORD rep_at = 0;
     bool going = false, attacking = false;   // a goto objective is set; attacking our player (the leader's says so)
     float goto_xyz[3] = {};
+    bool leader_in_car = false;    // follower: the leader's copy is in a car (last PED_STATE)
+    bool boarding = false;         // follower: an enter-as-passenger order is out (follow_seat)
+    bool dead_unreported = false;  // follower: our copy died where its death was not reported
 };
 std::vector<CreatedPed> created_peds;
 // Follower: to make a copy again when the game lost it (2026-09-28, THE PARTY:
@@ -3174,7 +3177,56 @@ void on_wanted_level(const uint8_t* p, size_t n) {
     wanted_known = wanted_dirty = true;
 }
 
+// The local vehicle pool's handles (index << 8 | flags), at most `max`.
+int vehicle_handles_guarded(int32_t* out, int max) {   // plain frame for __try
+    int n = 0;
+    __try {
+        auto site = reinterpret_cast<const uint8_t*>(STORE_CAR_VEHICLE_POOL);
+        if (site[0] != 0x8B || site[1] != 0x0D) return 0;
+        uintptr_t holder;
+        std::memcpy(&holder, site + 2, 4);
+        auto pool = *reinterpret_cast<const uintptr_t**>(holder);
+        auto flags = reinterpret_cast<const uint8_t*>(pool[1]);
+        for (int32_t i = 0; i < int32_t(pool[2]) && n < max; ++i)
+            if (!(flags[i] & 0x80)) out[n++] = i << 8 | flags[i];
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    }
+    return n;
+}
+
+// Measurement (2026-10-01: 3 stars brought cops only, no Vice Cheetahs, no
+// police heli). SP spawns them from this game's own CWanted: the models are
+// streamed in first (CStreaming::StreamVehiclesAndPeds), then CCarCtrl picks
+// the Vice Cheetah (every 120 s at most) and CHeli::UpdateHelis the heli. Every
+// 10 s at 3 stars or more: our level, which models are loaded, how many exist.
+void police_census() {
+    static DWORD next = 0;
+    static int logged = 0;
+    if (!police_on || team_wanted < 3 || logged >= 30 || GetTickCount() < next) return;
+    next = GetTickCount() + 10000, ++logged;
+    int32_t level = -1;
+    scm_run(ScmCode(0x01C0).i(0).out(0), &level, 1);   // STORE_WANTED_LEVEL
+    static const int32_t MODELS[] = {165, 227, 236, 156, 157, 220, 162};   // CHOPPER, POLMAV, VICECHEE, POLICE, ENFORCER, FBIRANCH, RHINO
+    static const char* const NAMES[] = {"chopper", "polmav", "vicechee", "police", "enforcer", "fbiranch", "rhino"};
+    int count[7] = {};
+    int32_t handles[256];
+    const int n = vehicle_handles_guarded(handles, 256);
+    for (int i = 0; i < n; ++i) {
+        int32_t m = -1;
+        if (!scm_run(ScmCode(0x0441).i(handles[i]).out(0), &m, 1)) continue;   // GET_CAR_MODEL
+        for (int k = 0; k < 7; ++k) count[k] += m == MODELS[k];
+    }
+    std::string line = "police census: level " + std::to_string(level) + ", " + std::to_string(n) + " vehicles;";
+    for (int k = 0; k < 7; ++k) {
+        bool loaded = false;
+        scm_run(ScmCode(0x0248).i(MODELS[k]), nullptr, 0, &loaded);   // HAS_MODEL_LOADED
+        line += std::string(" ") + NAMES[k] + (loaded ? " loaded " : " - ") + std::to_string(count[k]);
+    }
+    log(line.c_str());
+}
+
 void wanted_frame() {
+    police_census();
     static DWORD next = 0;
     if (!wanted_known || GetTickCount() < next) return;
     next = GetTickCount() + 250;
@@ -3447,15 +3499,19 @@ void collect_damage(CreatedPed& ped, const PedRead& r, std::string& out, int& n)
     const int32_t damage = ped.last_health >= 0 ? ped.last_health - health : 0;
     const uint8_t newly_dead = r.dead && !ped.reported_dead;
     if (!r.dead) std::memcpy(ped.last_xyz, r.xyz, 12);   // a dead ped's coordinates are not read
-    if ((damage > 0 || newly_dead) && !near_our_player(ped.last_xyz)) {
+    // Not reported either: a hit on our copy while it is on foot and the
+    // leader's is in a car (2026-10-01, THE PARTY: our Mercedes, never seated,
+    // was run over by the leader's bike here, and that killed his passenger).
+    const bool desynced = ped.leader_in_car && !r.in_car;
+    if ((damage > 0 || newly_dead) && (desynced || !near_our_player(ped.last_xyz))) {
         static int logged = 0;
         if (logged < 20 && ++logged) {
             char text[128];
-            std::snprintf(text, sizeof text, "ped sync: our copy of key %u %s far from our player; not reported", ped.key,
-                          newly_dead ? "died" : "was hurt");
+            std::snprintf(text, sizeof text, "ped sync: our copy of key %u %s %s; not reported", ped.key,
+                          newly_dead ? "died" : "was hurt", desynced ? "on foot while the leader's is in a car" : "far from our player");
             log(text);
         }
-        if (r.dead) ped.reported_dead = true;
+        if (r.dead) ped.reported_dead = true, ped.dead_unreported = true;
         ped.last_health = health;
         return;
     }
@@ -3582,10 +3638,20 @@ uint16_t server_id_of_vehicle_guarded(int32_t h) {   // plain frame for __try
 void vehicle_seat_of(int32_t h, uint16_t& vehicle, uint8_t& seat) {
     vehicle = 0, seat = 0;
     int32_t car = -1, driver = -1;
-    if (!scm_run(ScmCode(0x00D9).i(h).out(0), &car, 1) || car == -1) return;   // STORE_CAR_CHAR_IS_IN
-    const int32_t standin = standin_server_handle(car);
-    vehicle = standin >= 0 ? uint16_t(standin - VEHICLE_HANDLE_BASE) : server_id_of_vehicle_guarded(car);
-    seat = scm_run(ScmCode(0x046C).i(car).out(0), &driver, 1) && driver == h ? 0 : 1;   // GET_DRIVER_OF_CAR
+    // _NO_SAVE: 00D9 would also make the car a mission vehicle and move the game's StoreVehicleIndex [SP].
+    const bool ran = scm_run(ScmCode(0x03C0).i(h).out(0), &car, 1);   // STORE_CAR_CHAR_IS_IN_NO_SAVE
+    const int32_t standin = ran && car != -1 ? standin_server_handle(car) : -1;
+    if (ran && car != -1) vehicle = standin >= 0 ? uint16_t(standin - VEHICLE_HANDLE_BASE) : server_id_of_vehicle_guarded(car);
+    if (ran && car != -1) seat = scm_run(ScmCode(0x046C).i(car).out(0), &driver, 1) && driver == h ? 0 : 1;   // GET_DRIVER_OF_CAR
+    // Measurement (2026-10-01: every car came out as vehicle 0, so no follower
+    // ever seated a copy): each step, once per ped.
+    static std::set<int32_t> said;
+    if (said.size() < 40 && said.insert(h).second) {
+        char text[128];
+        std::snprintf(text, sizeof text, "ped sync: ped 0x%X in car: query %s, car 0x%X, stand-in %d, server id %u, seat %u", unsigned(h),
+                      ran ? "ran" : "FAILED", unsigned(car), standin, unsigned(vehicle), unsigned(seat));
+        log(text);
+    }
 }
 
 // Follower: seat our copy of a script ped where the leader has his (2026-09-28,
@@ -3593,14 +3659,46 @@ void vehicle_seat_of(int32_t h, uint16_t& vehicle, uint8_t& seat) {
 // vanished), or take it out when his is on foot. At most once a second a ped.
 void follow_seat(CreatedPed& ped, const PedRead& r, bool in_car, uint16_t vehicle, uint8_t seat, const float* xyz) {
     if (GetTickCount() - ped.seated_at < 1000) return;
+    // Measurement (2026-10-01, THE PARTY: no seat attempt was logged at all):
+    // why a copy whose leader's ped is in a car cannot follow it, once per ped.
+    auto why_not = [&](const char* why) {
+        static std::set<uint32_t> said;
+        if (!said.insert(ped.key).second) return;
+        char text[128];
+        std::snprintf(text, sizeof text, "ped sync: copy of key %u not seated: %s (server vehicle %u)", ped.key, why, unsigned(vehicle));
+        log(text);
+    };
+    if (in_car && !vehicle) why_not("the leader's car has no server id");
     if (in_car && vehicle) {
         const int32_t car = vehicle_by_server_id_guarded(VEHICLE_HANDLE_BASE + vehicle);
+        if (car < 0) why_not("no such car here");
         bool there = false;
-        if (car < 0 || (scm_run(ScmCode(0x00DB).i(ped.handle).i(car), nullptr, 0, &there) && there)) return;   // IS_CHAR_IN_CAR
+        if (car < 0 || (scm_run(ScmCode(0x00DB).i(ped.handle).i(car), nullptr, 0, &there) && there)) {   // IS_CHAR_IN_CAR
+            if (car >= 0 && ped.boarding) {
+                ped.boarding = false;
+                char text[96];
+                std::snprintf(text, sizeof text, "ped sync: ped 0x%X (key %u) boarded server vehicle %d", unsigned(ped.handle), ped.key, int(vehicle));
+                log(text);
+            }
+            return;
+        }
+        // VC has no WARP_CHAR_INTO_CAR_AS_PASSENGER (reVC leaves it out; 0x0431 is
+        // IS_CAR_PASSENGER_SEAT_FREE): a passenger copy boards as SP's group members
+        // do, SET_CHAR_OBJ_ENTER_CAR_AS_PASSENGER, from next to the car. The order
+        // is renewed every 4 s while it is not in.
+        if (seat != 0 && ped.boarding && GetTickCount() - ped.seated_at < 4000) return;
         ped.seated_at = GetTickCount();
         if (r.in_car) scm_run(ScmCode(0x0362).i(ped.handle).f(xyz[0]).f(xyz[1]).f(xyz[2]));   // out of the wrong car first
         bool ok;
-        if (seat == 0) {
+        if (seat != 0) {
+            int32_t v[3];
+            float at[3] = {};
+            if (scm_run(ScmCode(0x00AA).i(car).out(0).out(1).out(2), v, 3)) std::memcpy(at, v, 12);   // GET_CAR_COORDINATES
+            const float dx = r.xyz[0] - at[0], dy = r.xyz[1] - at[1];
+            if (dx * dx + dy * dy > 8.0f * 8.0f) scm_run(ScmCode(0x00A1).i(ped.handle).f(at[0] + 2.0f).f(at[1]).f(at[2]));   // next to it
+            ok = scm_run(ScmCode(0x01D4).i(ped.handle).i(car));   // SET_CHAR_OBJ_ENTER_CAR_AS_PASSENGER
+            ped.boarding = true;
+        } else {
             ScmCode warp(0x036A);   // WARP_CHAR_INTO_CAR, past VC:MP's player-only hook
             warp.i(ped.handle).i(car);
             uint8_t code[80] = {};
@@ -3608,17 +3706,18 @@ void follow_seat(CreatedPed& ped, const PedRead& r, bool in_car, uint16_t vehicl
             uint8_t script[0x88] = {};
             std::memcpy(script + 8, "coop", 5);
             ok = run_command_warp_unhooked(script, code, true);
-        } else {
-            ok = scm_run(ScmCode(0x0431).i(ped.handle).i(car).i(0));   // WARP_CHAR_INTO_CAR_AS_PASSENGER, front seat
         }
         static int logged = 0;
         if (logged < 20 && ++logged) {
             char text[128];
-            std::snprintf(text, sizeof text, "ped sync: ped 0x%X (key %u) seated in server vehicle %d as %s%s", unsigned(ped.handle), ped.key,
-                          int(vehicle), seat == 0 ? "driver" : "passenger", ok ? "" : " FAULTED");
+            std::snprintf(text, sizeof text, "ped sync: ped 0x%X (key %u) %s server vehicle %d%s", unsigned(ped.handle), ped.key,
+                          seat == 0 ? "seated as driver in" : "told to board as passenger", int(vehicle), ok ? "" : " FAULTED");
             log(text);
         }
-    } else if (!in_car && r.in_car) {
+    } else if (!in_car) {
+        ped.boarding = false;   // steer_to's goto replaces a boarding order
+    }
+    if (!in_car && r.in_car) {
         ped.seated_at = GetTickCount();
         scm_run(ScmCode(0x0362).i(ped.handle).f(xyz[0]).f(xyz[1]).f(xyz[2]));   // WARP_CHAR_FROM_CAR_TO_COORD
     }
@@ -3724,7 +3823,25 @@ void ped_tick(const uint8_t* p, uint32_t size) {   // PED_TICK: u8 is_leader
     for (CreatedPed& ped : created_peds) {
         if (find_ped(ped.key) != &ped) continue;   // stale entry of a reused variable
         const PedRead r = read_ped(ped.handle);
-        if (!r.ok) continue;
+        if (!r.ok) {
+            // Leader: a ped of ours that is gone is dead to the story, as SP's
+            // IS_CHAR_DEAD says for a handle with no ped (2026-10-01, THE PARTY:
+            // Mercedes, killed on the bike, vanished; the server kept her alive
+            // and the mission waited for her). Once, with the dead flag.
+            if (leader && !ped.reported_dead && n < 255 && ped_command(0x056D, ped.handle) != 1) {   // DOES_CHAR_EXIST
+                ped.reported_dead = true;
+                const uint8_t zeros[20] = {};   // position, heading, health 0
+                append(out, &ped.key, 4);
+                append(out, zeros, 20);
+                const uint8_t tail[5] = {1, 0, 0, 0, 0xFF};   // dead; no vehicle, seat 0, no target
+                append(out, tail, 5);
+                ++n;
+                char text[96];
+                std::snprintf(text, sizeof text, "ped sync: ped 0x%X (key %u) is gone: reported dead", unsigned(ped.handle), ped.key);
+                log(text);
+            }
+            continue;
+        }
         if (r.dead && !ped.drop_done) {
             if (leader) ped_drop(ped);   // before this tick's PED_STATE; the server dedupes anyway
             else ped.drop_done = true;   // the leader drops it
@@ -3912,11 +4029,23 @@ void ped_state(const uint8_t* p, uint32_t size) {   // PED_STATE from the leader
         }
         if (r.in_car) {
             int32_t car = -1;
-            if (scm_run(ScmCode(0x00D9).i(ped->handle).out(0), &car, 1) && car != -1) ped->last_vehicle = server_id_of_vehicle_guarded(car);
+            if (scm_run(ScmCode(0x03C0).i(ped->handle).out(0), &car, 1) && car != -1) ped->last_vehicle = server_id_of_vehicle_guarded(car);   // STORE_CAR_CHAR_IS_IN_NO_SAVE
         } else {
             ped->last_vehicle = 0;
         }
+        ped->leader_in_car = (flags & 2) != 0;
         collect_damage(*ped, r, damage, n);   // a local hit since the last tick is reported before it is overwritten
+        if (r.dead && ped->dead_unreported && !(flags & 1)) {
+            // Our copy died unreported (far away, or on foot while the leader's rode)
+            // and the leader's lives: the corpse goes, and the gone-copy path makes
+            // it again (2026-10-01, THE PARTY: the dead copy was teleported along).
+            ped_command(0x009B, ped->handle);   // DELETE_CHAR
+            ped->gone_logged = true;
+            char text[96];
+            std::snprintf(text, sizeof text, "ped sync: our dead copy 0x%X of key %u deleted: the leader's lives", unsigned(ped->handle), key);
+            log(text);
+            continue;
+        }
         if (r.dead) continue;
         static bool logged = false;
         if (!logged) logged = true, log("ped sync: first leader state applied");

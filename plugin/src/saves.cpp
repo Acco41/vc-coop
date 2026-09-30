@@ -23,11 +23,6 @@ constexpr uint32_t FORMAT_VERSION = 1;
 constexpr int WEAPON_SLOTS = 9;   // VC:MP's GetPlayerWeaponAtSlot 0..8
 const char* SAVE_DIR = "saves";   // next to server64.exe
 
-void put(std::string& s, const auto& v) { s.append(reinterpret_cast<const char*>(&v), sizeof v); }
-void put_str(std::string& s, const std::string& v) {
-    s += char(std::min<size_t>(v.size(), 255));
-    s.append(v, 0, std::min<size_t>(v.size(), 255));
-}
 
 uint32_t byte_sum(const std::string& s, size_t n) {
     uint32_t sum = 0;
@@ -133,9 +128,7 @@ struct Loading {   // a /loadsave from the leader's client
 } loading;
 
 void send_client(PluginFuncs* vc, int32_t player, coop_protocol::Type type, const std::string& payload) {
-    std::string msg(coop_protocol::MAGIC, 4);
-    msg += char(type);
-    msg += payload;
+    const std::string msg = coop_protocol::frame(type, payload);
     vc->SendClientScriptData(player, msg.data(), msg.size());
 }
 
@@ -254,8 +247,7 @@ void load(const SaveHost& h, int32_t player, const std::string& from, const std:
 
     // Everything checks out: the same teardown as /restartstory.
     h.world->mission_cleanup();
-    std::string reset(coop_protocol::MAGIC, 4);
-    reset += char(coop_protocol::CUTSCENE_RESET);
+    const std::string reset = coop_protocol::frame(coop_protocol::CUTSCENE_RESET, {});
     for (int32_t pl = 0; pl < int32_t(h.vc->GetMaxPlayers()); ++pl)
         if (h.world->coop_clients && h.world->coop_clients->count(pl)) h.vc->SendClientScriptData(pl, reset.data(), reset.size());
     h.clear_ambient_cars();   // clear_world deletes them; the ambient list must not keep ids the load reuses
@@ -344,8 +336,7 @@ void on_load_chunk(const SaveHost& h, int32_t player, const uint8_t* p, size_t n
 // they are rewritten by kind to the handles the WRLD block gives the imported
 // entities.
 
-// Our handle scheme (world.cpp).
-constexpr int32_t OBJECT_BASE = 0x20000, PICKUP_BASE = 0x30000, RECORD_BASE = 0x100000, PLAYER_CHAR = 0x7FFFFFF0;
+// Our handle scheme: world.hpp.
 
 struct HandleKinds {
     uint16_t id;

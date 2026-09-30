@@ -19,6 +19,13 @@
 
 namespace coop {
 
+// Little-endian writers for save blocks and protocol payloads (Reader reads them back).
+void put(std::string& s, const auto& v) { s.append(reinterpret_cast<const char*>(&v), sizeof v); }
+inline void put_str(std::string& s, const std::string& v) {   // u8 length + bytes, at most 255
+    s += char(v.size() < 255 ? v.size() : 255);
+    s.append(v, 0, v.size() < 255 ? v.size() : 255);
+}
+
 // Bounds-checked little-endian reader for save blocks (untrusted input): a
 // read past the end sets ok = false and returns zeros.
 struct Reader {

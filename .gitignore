@@ -32,3 +32,5 @@ client/play1.bat
 client/play2.bat
 client/launch2.bat
 docs/
+client/arrange.ps1
+docs/CHECKLIST.md
