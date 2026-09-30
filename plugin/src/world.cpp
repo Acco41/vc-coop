@@ -1014,8 +1014,12 @@ bool World::remote(scm::Thread& t, const scm::Instruction& ins, bool& result) {
         "SET_CHAR_STAY_IN_SAME_PLACE", "SET_CHAR_PERSONALITY", "SET_CHAR_WAIT_STATE", "SET_CHAR_CEASE_ATTACK_TIMER",
         "SET_CHAR_RUNNING", "SET_CHAR_USE_PEDNODE_SEEK", "SET_CHAR_CROUCH_WHEN_THREATENED", "SET_CHAR_AS_LEADER",
         "SET_PLAYER_AS_LEADER"};
-    const bool ai_only = (name.rfind("SET_CHAR_OBJ_", 0) == 0 || AI.count(name)) && !A.empty() && A[0].type != scm::TEXT_LABEL &&
-                         vm_.get_int(t, A[0]) != PLAYER_CHAR;
+    // Plain moves go to every game: a copy that only follows PED_STATE is seconds
+    // late, and the intro deletes Ken 3 s after he leaves the car (2026-09-30:
+    // the followers' Ken never ran to his office). The sync corrects any drift.
+    static const std::set<uint16_t> MOVES = {0x01D3, 0x03E2, 0x0211, 0x0239, 0x0319};   // LEAVE_CAR, LEAVE_ANY_CAR, GOTO/RUN_TO_COORD, SET_CHAR_RUNNING
+    const bool ai_only = (name.rfind("SET_CHAR_OBJ_", 0) == 0 || AI.count(name)) && !MOVES.count(ins.opcode) && !A.empty() &&
+                         A[0].type != scm::TEXT_LABEL && vm_.get_int(t, A[0]) != PLAYER_CHAR;
     std::string body;
     put(body, uint16_t(by_index ? ins.opcode - 1 : ins.opcode));
     body += char(A.size());
@@ -1158,6 +1162,17 @@ void World::on_exec_result(int32_t player, const uint8_t* p, size_t size) {
         }
         pending.done = true;
     }
+    if (auto it = replies_.find(request); it != replies_.end() && it->second.first == player) {   // a command's query
+        std::vector<int32_t> out;
+        for (size_t i = 0; i < p[5] && 6 + 4 * (i + 1) <= size; ++i) {
+            int32_t v;
+            std::memcpy(&v, p + 6 + 4 * i, 4);
+            out.push_back(v);
+        }
+        auto done = std::move(it->second.second);
+        replies_.erase(it);
+        done(out);
+    }
     if (test_ && test_->request == request && test_->player == player) {   // /clienttest
         test_->cond = p[4] != 0;
         for (size_t i = 0; i < p[5] && 6 + 4 * (i + 1) <= size; ++i) {
@@ -1210,6 +1225,10 @@ void World::on_ped_state(int32_t player, const uint8_t* p, size_t size) {
             ped_death_logged_ = true;
         }
         alive = !dead;
+        uint16_t car;
+        std::memcpy(&car, rec + 25, 2);
+        if (!dead && (rec[24] & 2) && car) ped_cars_[s->second] = car;
+        else ped_cars_.erase(s->second);
     }
     std::string payload(reinterpret_cast<const char*>(p), size);
     if (coop_clients)
@@ -1380,6 +1399,297 @@ bool World::on_mission() {
     if (vm_.mission_flag_offset < 0) return vm_.mission_running;
     scm::Thread globals;
     return vm_.get_int(globals, scm::Arg{scm::GLOBAL_VAR, vm_.mission_flag_offset}) != 0;
+}
+
+// /cleanup: what a mission's end does, and more: every script car no player
+// sits in is deleted now, held ones included (saves before 2026-09-30 carried
+// cars players had driven off as held for ever). Not during a mission.
+void World::debug_cleanup(int32_t player) {
+    if (vm_.mission_running || on_mission()) {
+        vc_->SendClientMessage(player, 0xFF8080FF, "/cleanup: not during a mission.");
+        return;
+    }
+    mission_cleanup();
+    std::set<int32_t> occupied;
+    for (int32_t p : players())
+        if (in_car(p)) occupied.insert(vc_->GetPlayerVehicleId(p));
+    int n = 0;
+    for (int32_t v : std::set<int32_t>(script_cars_)) {
+        if (occupied.count(v)) continue;
+        if (vc_->CheckEntityExists(vcmpEntityPoolVehicle, v)) vc_->DeleteVehicle(v), ++n;
+        forget_car(v);
+    }
+    for (int32_t v : std::set<int32_t>(unneeded_cars_))
+        if (!occupied.count(v) && vc_->CheckEntityExists(vcmpEntityPoolVehicle, v)) vc_->DeleteVehicle(v), ++n;
+    unneeded_cars_.clear();
+    log("[coop] player %d used /cleanup: %d script cars deleted", player, n);
+    vc_->SendClientMessage(-1, 0xFFFF00FF, "Cleanup: %d script cars deleted, mission state reset.", n);
+}
+
+// /fail: the running mission fails as if the leader had died (its own fail
+// branch: MISSION FAILED, cleanup), also past SET_DEATHARREST_STATE 0.
+void World::debug_fail(int32_t player) {
+    const std::string failed = vm_.deatharrest(true);
+    if (failed.empty()) {
+        vc_->SendClientMessage(player, 0xFF8080FF, "/fail: no mission to fail (or it is not inside a GOSUB yet).");
+        return;
+    }
+    log("[coop] player %d used /fail: mission '%s' failed", player, failed.c_str());
+    vc_->SendClientMessage(-1, 0xFFFF00FF, "Mission '%s' failed (/fail).", failed.c_str());
+}
+
+// /clearpeds: SP CLEAR_AREA_OF_CHARS over the whole map on every coop client.
+// The game removes only peds that CanBeDeleted: released script peds and
+// ambient ones, never a mission's live peds or a player.
+void World::debug_clearpeds(int32_t player) {
+    auto bits = [](float f) { int32_t v; std::memcpy(&v, &f, 4); return v; };
+    exec_all(0x042B, {bits(-5000.0f), bits(-5000.0f), bits(-500.0f), bits(5000.0f), bits(5000.0f), bits(5000.0f)});
+    log("[coop] player %d used /clearpeds", player);
+    vc_->SendClientMessage(-1, 0xFFFF00FF, "Peds cleared (released and ambient ones).");
+}
+
+void World::debug_objective(int32_t player) {
+    if (last_subtitle_.empty() && last_help_.empty()) {
+        vc_->SendClientMessage(player, 0xFF8080FF, "No mission text yet.");
+        return;
+    }
+    if (!last_subtitle_.empty()) message(MSG_SUBTITLE, last_subtitle_, player);
+    if (!last_help_.empty()) message(MSG_HELP, last_help_, player);
+}
+
+// The zone's name as the game shows it: the smallest navig.zon zone around
+// (x, y) whose name is a GXT key (info.zon's names are not).
+std::string World::zone_name(float x, float y) const {
+    const Zone* best = nullptr;
+    for (const Zone& z : zones_)
+        if (in_box(x, z.x1, z.x2) && in_box(y, z.y1, z.y2) && gxt_.get(z.name) != z.name &&
+            (!best || (z.x2 - z.x1) * (z.y2 - z.y1) < (best->x2 - best->x1) * (best->y2 - best->y1)))
+            best = &z;
+    return best ? gxt_.get(best->name) : "Vice City";
+}
+
+namespace {
+const char* compass(float dx, float dy) {   // +y is north, +x east
+    static const char* const DIR[] = {"N", "NE", "E", "SE", "S", "SW", "W", "NW"};
+    const float deg = std::atan2(dx, dy) * 57.29578f;
+    return DIR[int(std::lround((deg < 0 ? deg + 360.0f : deg) / 45.0f)) % 8];
+}
+}  // namespace
+
+// /where: the mission's blips (off a mission: the contact points), nearest first.
+void World::debug_where(int32_t player) {
+    float px, py, pz;
+    if (!pos_of(player, px, py, pz)) return;
+    const bool mission = vm_.mission_running || on_mission();
+    struct Spot { float d, x, y; const char* what; };
+    std::vector<Spot> spots;
+    static const char* const KIND[] = {"marker", "car", "ped", "object", "pickup"};
+    for (const auto& [h, b] : blips_) {
+        if (b.sprite != 0 || (mission ? b.contact : !b.contact)) continue;
+        float x = b.x, y = b.y, z = b.z;
+        if (b.kind != 0 && !entity_pos(b.target, x, y, z)) continue;
+        spots.push_back({std::hypot(x - px, y - py), x, y, KIND[std::clamp(b.kind, 0, 4)]});
+    }
+    std::sort(spots.begin(), spots.end(), [](const Spot& a, const Spot& b) { return a.d < b.d; });
+    if (spots.empty()) {
+        vc_->SendClientMessage(player, 0xFF8080FF, mission ? "No mission blip right now." : "No contact point on the map.");
+        return;
+    }
+    for (size_t i = 0; i < spots.size() && i < 4; ++i)
+        vc_->SendClientMessage(player, 0xFFFF00FF, "%s %s: %s, %.0f units %s", mission ? "Mission" : "Contact", spots[i].what,
+                               zone_name(spots[i].x, spots[i].y).c_str(), spots[i].d, compass(spots[i].x - px, spots[i].y - py));
+}
+
+// /warp: the contact points and the radar icons (safehouses, shops...), in
+// blip order. /warp N or /warp PLACE (part of the zone's name): the team there.
+void World::debug_warp(int32_t player, const std::string& arg) {
+    struct Place { float x, y, z; std::string name; };
+    std::vector<Place> places;
+    for (const auto& [h, b] : blips_)
+        if (b.kind == 0 && (b.contact || (b.sprite != 0 && !b.short_range)))
+            places.push_back({b.x, b.y, b.z, zone_name(b.x, b.y) + (b.contact ? " (contact)" : " (icon " + std::to_string(b.sprite) + ")")});
+    if (places.empty()) {
+        vc_->SendClientMessage(player, 0xFF8080FF, "No places yet (the story sets them up: /startstory or /setup).");
+        return;
+    }
+    if (arg.empty()) {
+        std::string line;
+        for (size_t i = 0; i < places.size(); ++i) {
+            const std::string item = std::to_string(i + 1) + " " + places[i].name;
+            if (line.size() + item.size() + 3 > 95) vc_->SendClientMessage(player, 0xFFFF00FF, "%s", line.c_str()), line.clear();
+            line += (line.empty() ? "" : " | ") + item;
+        }
+        if (!line.empty()) vc_->SendClientMessage(player, 0xFFFF00FF, "%s", line.c_str());
+        vc_->SendClientMessage(player, 0xFFFF00FF, "/warp N or /warp PLACE brings the team there.");
+        return;
+    }
+    const Place* to = nullptr;
+    char* end = nullptr;
+    const long n = std::strtol(arg.c_str(), &end, 10);
+    if (end && *end == 0 && n >= 1 && size_t(n) <= places.size()) to = &places[size_t(n) - 1];
+    auto lower = [](std::string s) { for (char& c : s) c = char(std::tolower(static_cast<unsigned char>(c))); return s; };
+    for (const Place& p : places)
+        if (!to && lower(p.name).find(lower(arg)) != std::string::npos) to = &p;
+    if (!to) {
+        vc_->SendClientMessage(player, 0xFF8080FF, "No place '%s'. /warp lists them.", arg.c_str());
+        return;
+    }
+    int i = 0;
+    for (int32_t p : players()) {
+        const float a = float(i++) * 1.2f, x = to->x + (i > 1 ? 2.0f * std::cos(a) : 0.0f), y = to->y + (i > 1 ? 2.0f * std::sin(a) : 0.0f);
+        if (to->z > -50.0f) vc_->SetPlayerPosition(p, x, y, to->z + PED_BASE);
+        else tp_ground(p, x, y);   // a blip without its height
+    }
+    log("[coop] player %d warped the team to %s (%.1f, %.1f, %.1f)", player, to->name.c_str(), to->x, to->y, to->z);
+    vc_->SendClientMessage(-1, 0xFFFF00FF, "Team warped to %s.", to->name.c_str());
+}
+
+void World::debug_team(int32_t player) {
+    const int32_t L = leader();
+    float lx = 0, ly = 0, lz = 0;
+    const bool has_leader = pos_of(L, lx, ly, lz);
+    for (uint32_t p = 0, n = vc_->GetMaxPlayers(); p < n; ++p) {
+        if (!vc_->IsPlayerConnected(int32_t(p))) continue;
+        char nick[64] = {}, where[48] = "not spawned";
+        vc_->GetPlayerName(int32_t(p), nick, sizeof nick);
+        float x, y, z;
+        if (vc_->IsPlayerSpawned(int32_t(p)) && pos_of(int32_t(p), x, y, z)) {
+            if (int32_t(p) == L) std::snprintf(where, sizeof where, "leader");
+            else if (has_leader) std::snprintf(where, sizeof where, "%.0f u from leader", std::hypot(x - lx, y - ly));
+        }
+        const int32_t v = in_car(int32_t(p)) ? vc_->GetPlayerVehicleId(int32_t(p)) : -1;
+        char car[24] = "on foot";
+        if (v >= 0) std::snprintf(car, sizeof car, "car model %d", vc_->GetVehicleModel(v));
+        vc_->SendClientMessage(player, 0xFFFF00FF, "%u %.24s: hp %.0f ar %.0f, %s, %s, %s", p, nick, vc_->GetPlayerHealth(int32_t(p)),
+                               vc_->GetPlayerArmour(int32_t(p)), where, car,
+                               coop_clients && coop_clients->count(int32_t(p)) ? "coop" : "no coop");
+    }
+}
+
+// /tp X Y: the player goes to (x, y) at z 20, where GTA holds a ped still until
+// the collision is loaded; 1.5 s later his own client finds the ground there
+// (GET_GROUND_Z_FOR_3D_COORD from z 1000) and he is put on it.
+void World::tp_ground(int32_t player, float x, float y) {
+    if (!coop_clients || !coop_clients->count(player)) {
+        vc_->SendClientMessage(player, 0xFF8080FF, "Finding the ground needs the coop client: give a z too.");
+        return;
+    }
+    vc_->SetPlayerPosition(player, x, y, 20.0f);
+    later(1500, [this, player, x, y] {
+        if (!vc_->IsPlayerConnected(player)) return;
+        const uint32_t request = ++next_request_;
+        std::string msg;
+        put(msg, request), put(msg, uint16_t(0x02CE));
+        msg += char(4);
+        for (float v : {x, y, 1000.0f}) msg += char(coop_protocol::ARG_VALUE), put(msg, v);
+        msg += char(coop_protocol::ARG_OUT);
+        put(msg, uint32_t(0));   // not a script variable
+        replies_[request] = {player, [this, player, x, y](const std::vector<int32_t>& out) {
+            float z = 0;
+            if (!out.empty()) std::memcpy(&z, &out[0], 4);
+            if (z == 0.0f) {   // nothing found (no collision): stay at 20
+                vc_->SendClientMessage(player, 0xFF8080FF, "No ground found under (%.1f, %.1f).", x, y);
+                return;
+            }
+            vc_->SetPlayerPosition(player, x, y, z + PED_BASE);
+            log("[coop] player %d teleported to (%.1f, %.1f, %.1f) on the ground", player, x, y, z);
+        }};
+        send_client(player, coop_protocol::EXEC, msg);
+    });
+}
+
+// /anim NAME|GROUP ID: the player plays a ped animation (VC:MP syncs it). A
+// group outside ped.ifp is REQUEST_ANIMATION'd on every coop client first
+// (VC:MP only plays loaded ones) and played a second later.
+// IDs: reference/animations_vc.txt.
+namespace {
+struct Anim { const char* name; int32_t group, id; const char* ifp; };
+const Anim ANIMS[] = {
+    {"handsup", 0, 161, nullptr}, {"cower", 0, 162, nullptr}, {"finger", 0, 163, nullptr}, {"phone", 0, 166, nullptr},
+    {"sit", 0, 167, nullptr}, {"atm", 0, 171, nullptr}, {"scratch", 0, 152, nullptr}, {"tired", 0, 9, nullptr},
+    {"chat", 0, 11, nullptr}, {"taxi", 0, 12, nullptr}, {"duck", 0, 157, nullptr}, {"dive", 0, 151, nullptr},
+    {"faint", 0, 147, nullptr}, {"dead", 0, 17, nullptr}, {"drown", 0, 156, nullptr}, {"getup", 0, 137, nullptr},
+    {"kick", 0, 50, nullptr}, {"roundhouse", 0, 54, nullptr}, {"headbutt", 0, 49, nullptr}, {"bomber", 0, 62, nullptr},
+    {"stomp", 0, 65, nullptr}, {"cpr", 24, 214, "medic"}, {"sunbathe", 25, 210, "sunbathe"}, {"stretch", 26, 215, "playidles"},
+    {"watch", 26, 216, "playidles"}, {"shoulders", 26, 217, "playidles"}, {"legs", 26, 218, "playidles"},
+    {"angry", 27, 219, "riot"}, {"chant", 27, 221, "riot"}, {"punches", 27, 222, "riot"}, {"shout", 27, 223, "riot"},
+    {"fuku", 27, 225, "riot"}, {"dance", 28, 226, "strip"}, {"dance2", 28, 227, "strip"}, {"dance3", 28, 229, "strip"},
+    {"lance", 29, 210, "lance"},
+};
+// /sound NAME|ID: a game sound at the player, heard by everyone near. IDs: reference/sounds.txt.
+struct Sound { const char* name; int32_t id; };
+const Sound SOUNDS[] = {
+    {"horn", 0}, {"siren", 27}, {"ambulance", 29}, {"whoopee", 31}, {"carboom", 47}, {"boom", 48}, {"pistol", 50},
+    {"shotgun", 66}, {"minigun", 82}, {"glass", 146}, {"phone", 267}, {"splash", 324}, {"squish", 325}, {"beep", 334},
+    {"hydraulics", 336}, {"keepy", 339}, {"degenatron", 340}, {"chainsaw", 419}, {"ding", 465}, {"alarm", 470},
+    {"snore", 471}, {"scream", 2914}, {"yell", 3013}, {"grunt", 3048}, {"tommy", 8694},
+};
+template <class T, size_t N>
+void send_names(PluginFuncs* vc, int32_t player, const T (&list)[N], const char* title) {
+    std::string line = title;
+    for (const T& e : list) {
+        if (line.size() + std::strlen(e.name) + 1 > 95) vc->SendClientMessage(player, 0xFFFF00FF, "%s", line.c_str()), line.clear();
+        line += (line.empty() ? "" : " ") + std::string(e.name);
+    }
+    vc->SendClientMessage(player, 0xFFFF00FF, "%s", line.c_str());
+}
+}  // namespace
+
+void World::debug_anim(int32_t player, const std::string& a, const std::string& b) {
+    if (a.empty() || a == "list") {
+        if (a.empty()) vc_->SendClientMessage(player, 0xFFFF00FF, "Usage: /anim NAME, /anim GROUP ID, /anim list");
+        else send_names(vc_, player, ANIMS, "Anims:");
+        return;
+    }
+    int32_t group = -1, id = -1;
+    const char* ifp = nullptr;
+    for (const Anim& e : ANIMS)
+        if (a == e.name) group = e.group, id = e.id, ifp = e.ifp;
+    if (group < 0 && !b.empty()) group = std::atoi(a.c_str()), id = std::atoi(b.c_str());
+    if (group < 0 || id < 0) {
+        vc_->SendClientMessage(player, 0xFF8080FF, "No anim '%s'. /anim list shows the names; or /anim GROUP ID.", a.c_str());
+        return;
+    }
+    static const char* const IFP[] = {nullptr, nullptr, nullptr, nullptr, "bikev", "bikeh", "biked", nullptr, nullptr, "knife",
+        nullptr, nullptr, nullptr, "python", nullptr, "shotgun", "buddy", "tec", "uzi", "rifle", "m60", "sniper", "grenade",
+        "flame", "medic", "sunbathe", "playidles", "riot", "strip", "lance"};
+    if (!ifp && group >= 0 && group < int32_t(std::size(IFP))) ifp = IFP[group];
+    if (!ifp) {
+        vc_->SetPlayerAnimation(player, group, id);
+        return;
+    }
+    std::string msg;
+    put(msg, uint32_t(0)), put(msg, uint16_t(0x04ED));   // REQUEST_ANIMATION ifp
+    msg += char(1), msg += char(coop_protocol::ARG_TEXT);
+    char text[8] = {};
+    std::strncpy(text, ifp, 7);
+    msg.append(text, 8);
+    send_all(coop_protocol::EXEC, msg);
+    later(1000, [this, player, group, id] {
+        if (vc_->IsPlayerSpawned(player)) vc_->SetPlayerAnimation(player, group, id);
+    });
+}
+
+void World::debug_sound(int32_t player, const std::string& a) {
+    if (a.empty() || a == "list") {
+        if (a.empty()) vc_->SendClientMessage(player, 0xFFFF00FF, "Usage: /sound NAME, /sound ID, /sound list");
+        else send_names(vc_, player, SOUNDS, "Sounds:");
+        return;
+    }
+    int32_t id = -1;
+    for (const Sound& e : SOUNDS)
+        if (a == e.name) id = e.id;
+    char* end = nullptr;
+    if (id < 0) {
+        const long n = std::strtol(a.c_str(), &end, 10);
+        if (end && *end == 0 && n >= 0) id = int32_t(n);
+    }
+    float x, y, z;
+    if (id < 0) {
+        vc_->SendClientMessage(player, 0xFF8080FF, "No sound '%s'. /sound list shows the names; or /sound ID.", a.c_str());
+    } else if (pos_of(player, x, y, z)) {
+        vc_->PlaySound(vc_->GetPlayerWorld(player), id, x, y, z);
+    }
 }
 
 // /rampage N: the leader onto rampage N's skull (the script's handles &5616 +
@@ -1608,6 +1918,9 @@ int World::clear_cars(const std::function<bool(float, float, float)>& inside) {
     std::set<int32_t> occupied, cargen;
     for (int32_t p : players())
         if (vc_->GetPlayerVehicleId(p) > 0) occupied.insert(vc_->GetPlayerVehicleId(p));
+    // SP CanBeDeleted: not with a mission ped inside (2026-09-30, GENERL3: the
+    // player's car went with Lance in it and the deal stalled).
+    for (const auto& [h, v] : ped_cars_) occupied.insert(v);
     for (const auto& [h, g] : cargens_) cargen.insert(g.vehicle);
     int n = 0;
     for (int32_t v = 0; v < 1000; ++v) {
@@ -1746,6 +2059,8 @@ void World::message(int type, const std::string& text, int32_t player) {
         if (std::count(s.begin(), s.end(), '~') % 2) s.resize(s.rfind('~'));
     }
     vc_->SendGameMessage(player, type, "%s", s.c_str());
+    if (player == -1 && type == MSG_SUBTITLE) last_subtitle_ = s;
+    if (player == -1 && type == MSG_HELP) last_help_ = s;
 }
 
 // Only contact-point blips get a ground marker, and only off-mission: the game's
@@ -1864,6 +2179,16 @@ void World::draw_sphere(float x, float y, float z, float r) {
 // Ped sync heartbeat: 4 Hz on the real clock (not the story clock, so /crowd and
 // /ped work before /startstory). Tells each coop client whether it owns the peds.
 void World::ped_heartbeat(uint32_t now_ms) {
+    real_now_ = now_ms;
+    for (auto it = later_.begin(); it != later_.end();) {   // commands' delayed steps (real clock)
+        if (now_ms < it->first) {
+            ++it;
+            continue;
+        }
+        auto step = std::move(it->second);
+        it = later_.erase(it);
+        step();
+    }
     if (!coop_clients || now_ms - ped_tick_sent_ < 250) return;
     ped_tick_sent_ = now_ms;
     const int32_t L = leader();
@@ -2225,7 +2550,10 @@ void World::frame(uint32_t now_ms) {
                                      vc_->GetVehiclePosition(v, &x, &y, &z) != vcmpErrorNone;
             for (int32_t p : ps) {
                 float px, py, pz;
-                if (in_car(p) && vc_->GetPlayerVehicleId(p) == v) gone = true;   // taken: stop tracking
+                // Taken: a random car now (SP), no longer held. Staying in script_cars_
+                // made it a held car in every save after, which CLEAR_AREA skipped
+                // (2026-09-30, GENERL3 softlock on the player's car).
+                if (in_car(p) && vc_->GetPlayerVehicleId(p) == v) gone = true, script_cars_.erase(v);
                 else if (!gone && pos_of(p, px, py, pz) && (px - x) * (px - x) + (py - y) * (py - y) < 150.0f * 150.0f)
                     keep = true;
             }
@@ -2279,7 +2607,7 @@ void World::mission_cleanup() {
         return f == 0x01EB || f == 0x03DE || f == 0x03C7 || f == 0x01F7 || f == 0x03BF;
     });
     // The clients let go of every ped they made (MISSION_CLEANUP above).
-    client_peds_.clear(), ped_drops_.clear(), not_loaded_since_.clear();
+    client_peds_.clear(), ped_cars_.clear(), ped_drops_.clear(), not_loaded_since_.clear();
     clocks_frozen_ = false;
     stuck_checks_.clear(), upsidedown_checks_.clear();
     for (int32_t p : players()) {
@@ -3787,7 +4115,7 @@ bool World::call(scm::Thread& t, const scm::Instruction& ins) {
         return false;
     }
     case 0x009B: case 0x034F:                                     // DELETE_CHAR / REMOVE_CHAR_ELEGANTLY
-        chars_.erase(I(0)), client_peds_.erase(I(0));
+        chars_.erase(I(0)), client_peds_.erase(I(0)), ped_cars_.erase(I(0));
         return false;
     case 0x0118:                                                  // IS_CHAR_DEAD
         if (I(0) == PLAYER_CHAR) return L >= 0 && vc_->GetPlayerHealth(L) <= 0;
@@ -3916,10 +4244,9 @@ bool World::call(scm::Thread& t, const scm::Instruction& ins) {
         // SP ClearExcitingStuffFromArea: the vehicles that CanBeDeleted go too, so
         // players' parked cars no longer block a mission's route (2026-09-28: GENERL3's
         // Cubans stopped at the players' cars). GTA's own peds are the clients'.
+        // 2D, as SP: GENERL3 passes z 100 / 500 with radius 100 / 500.
         const float x = F(0), y = F(1), z = F(2), r = F(3);
-        const int n = clear_cars([&](float vx, float vy, float vz) {
-            return (vx - x) * (vx - x) + (vy - y) * (vy - y) + (z > -100.0f ? (vz - z) * (vz - z) : 0.0f) < r * r;
-        });
+        const int n = clear_cars([&](float vx, float vy, float) { return (vx - x) * (vx - x) + (vy - y) * (vy - y) < r * r; });
         if (n) log("[coop] CLEAR_AREA (%.0f, %.0f, %.0f) r %.0f in '%s': %d vehicle(s) cleared", x, y, z, r, t.name.c_str(), n);
         return false;
     }

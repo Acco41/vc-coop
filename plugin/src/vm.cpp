@@ -86,14 +86,14 @@ Thread& Vm::start_thread(uint32_t ip, bool mission) {
     return ref;
 }
 
-std::string Vm::deatharrest() {
+std::string Vm::deatharrest(bool force) {
     if (mission_flag_offset < 0) return "";
     Arg flag{GLOBAL_VAR};
     flag.i = mission_flag_offset;
     Thread globals;   // a global does not depend on the thread
-    if (get_int(globals, flag) != 1) return "";   // CTheScripts::IsPlayerOnAMission
+    if (get_int(globals, flag) != 1 && !force) return "";   // CTheScripts::IsPlayerOnAMission (/start leaves it clear)
     for (auto& t : threads) {
-        if (!t->alive || !t->is_mission || !t->deatharrest || t->sp <= 0) continue;
+        if (!t->alive || !t->is_mission || (!t->deatharrest && !force) || (force && !t->mission_flag) || t->sp <= 0) continue;
         while (t->sp > 1) --t->sp;
         t->ip = t->stack[--t->sp];
         t->deatharrest_executed = true;
@@ -434,6 +434,11 @@ bool Vm::step(Thread& t) {
         int32_t idx = get_int(t, A[0]);
         if (idx < 0 || size_t(idx) >= script.missions.size())
             throw std::runtime_error("mission " + std::to_string(idx) + " not in the table");
+        if (idx == skip_launch) {   // /setup: MAIN's intro launch
+            skip_launch = -1;
+            say("[scm] mission " + std::to_string(idx) + " launch skipped (/setup)");
+            return false;
+        }
         start_thread(script.missions[idx], true).mission_flag = true;
         mission_running = true;
         say("[scm] mission " + std::to_string(idx) + " launched at " + hex(script.missions[idx]));

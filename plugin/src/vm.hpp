@@ -70,7 +70,7 @@ public:
     // check on returns to its outermost GOSUB's return address (the mission's
     // failure path), HAS_DEATHARREST_BEEN_EXECUTED turns true and OnAMissionFlag
     // is cleared. Returns that thread's name, or "" when none qualified.
-    std::string deatharrest();
+    std::string deatharrest(bool force = false);   // force: /fail, also past SET_DEATHARREST_STATE 0
 
     // VC's script save block (CTheScripts::SaveAllScripts, from the 'SCR\0'
     // tag on): the variable space, then one 136-byte record per thread in
@@ -90,6 +90,7 @@ public:
     float time_step = 1.0f;          // CTimer::ms_fTimeStep: frame ms / 20
     int32_t mission_flag_offset = -1;   // DECLARE_MISSION_FLAG global
     bool mission_running = false;
+    int32_t skip_launch = -1;        // LOAD_AND_LAUNCH_MISSION_INTERNAL index skipped once (/setup: 1, the intro)
     uint64_t instructions = 0;
     std::map<uint16_t, uint64_t> world_calls;   // opcode -> times sent to `world`
     // Set by `world` to leave the thread on the current command and run it

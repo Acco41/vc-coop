@@ -134,6 +134,18 @@ public:
     void debug_garages(int32_t player);
     void debug_garage_type(int32_t player, int32_t handle, int32_t type);
     void debug_rampage(int32_t player, int32_t n);   // /rampage N: the leader to skull N (0..34)
+    void debug_cleanup(int32_t player);              // /cleanup: mission cleanup, and every script car no player sits in goes
+    void debug_fail(int32_t player);                 // /fail: the running mission takes its fail path (death-arrest)
+    void debug_clearpeds(int32_t player);            // /clearpeds: CLEAR_AREA_OF_CHARS over the map on every coop client
+    void debug_objective(int32_t player);            // /objective: the last mission text again
+    void debug_where(int32_t player);                // /where: the mission blips (or contact points), distance and direction
+    void debug_warp(int32_t player, const std::string& arg);   // /warp [N|PLACE]: the team to a contact point or radar icon
+    void debug_team(int32_t player);                 // /team: every player, one line each
+    void tp_ground(int32_t player, float x, float y);   // /tp X Y: the player's own client finds the ground
+    void debug_anim(int32_t player, const std::string& a, const std::string& b);   // /anim NAME | GROUP ID | list
+    void debug_sound(int32_t player, const std::string& a);                        // /sound NAME | ID | list
+    // A step `ms` from now on the real clock (ped_heartbeat runs it), e.g. after a model or collision load.
+    void later(uint32_t ms, std::function<void()> step) { later_.emplace(real_now_ + ms, std::move(step)); }
     // ACTIVATE_SAVE_MENU: the player the save is for (whoever took the save
     // disk, else the leader), handed out once; HAS_SAVE_GAME_FINISHED is true
     // once it has been taken.
@@ -234,6 +246,12 @@ private:
     bool needs_checkpoint();   // someone has no coop client: they need the VC:MP stand-in
     void draw_sphere(float x, float y, float z, float r);
     void message(int type, const std::string& text, int32_t player = -1);
+    std::multimap<uint32_t, std::function<void()>> later_;   // real ms -> step (later())
+    uint32_t real_now_ = 0;
+    std::string last_subtitle_, last_help_;          // the last PRINT*/PRINT_HELP to everyone (/objective)
+    std::string zone_name(float x, float y) const;   // the navig.zon zone's GXT name, as the game's zone text
+    // Command queries to a client outside any script thread (/tp X Y): request -> player, callback.
+    std::map<uint32_t, std::pair<int32_t, std::function<void(const std::vector<int32_t>&)>>> replies_;
     std::string text(const scm::Arg& key, int32_t number = INT32_MIN) const;
     std::string text(const std::string& key, int32_t number = INT32_MIN) const;
 
@@ -256,6 +274,7 @@ private:
     // each is dead, so IS_CHAR_DEAD reads it here instead of guessing.
     // Missing handle = fall back to the chars_-based answer below.
     std::map<int32_t, bool> client_peds_;
+    std::map<int32_t, int32_t> ped_cars_;            // script ped handle -> server vehicle it sits in (leader's PED_STATE)
     std::set<int32_t> ped_drops_;   // ped handles whose death drop was made (PED_DROP once per death)
     std::map<int32_t, Blip> blips_;
     std::map<int32_t, CarGen> cargens_;

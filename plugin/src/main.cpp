@@ -610,6 +610,64 @@ void restart_story(int32_t id) {
     vc->SendClientMessage(-1, 0xFFFF00FF, "The story has restarted.");
 }
 
+scm::Thread* mission_thread() {
+    for (auto& t : vm->threads)
+        if (t->alive && t->mission_flag) return t.get();
+    return nullptr;
+}
+
+// /pass: the mission thread jumps to its passed block, which every story
+// mission reaches by a GOTO and leaves by the RETURN of the body's outer
+// GOSUB (checked for all 57 REGISTER_MISSION_PASSED in main.scm): the jump
+// target nearest before REGISTER_MISSION_PASSED, with only the outermost
+// return address left on the stack. Then the mission's own cleanup runs.
+void pass_mission(int32_t id) {
+    scm::Thread* t = vm ? mission_thread() : nullptr;
+    const auto& missions = vm ? vm->script.missions : std::vector<uint32_t>();
+    size_t m = missions.size();
+    for (size_t i = 0; t && i < missions.size(); ++i)
+        if (t->ip >= missions[i] && t->ip < vm->script.region_end(missions[i])) m = i;
+    if (!t || t->sp <= 0 || m == missions.size()) {
+        vc->SendClientMessage(id, 0xFF8080FF, "/pass: no mission to pass (or it is not inside a GOSUB yet).");
+        return;
+    }
+    const auto code = decode_region(missions[m]);
+    uint32_t reg = 0, start = 0;
+    for (const auto& in : code)
+        if (in.opcode == 0x0318 && !reg) reg = in.offset;   // REGISTER_MISSION_PASSED
+    for (const auto& in : code)
+        if ((in.opcode == 0x0002 || in.opcode == 0x004D || in.opcode == 0x0050) && !in.args.empty()) {   // GOTO, GOTO_IF_FALSE, GOSUB
+            const uint32_t to = vm->script.resolve_label(in.args[0].i, in.offset);
+            if (to <= reg && to > start) start = to;
+        }
+    if (!reg || !start) {
+        vc->SendClientMessage(id, 0xFF8080FF, "/pass: '%s' has no passed block.", t->name.c_str());
+        return;
+    }
+    t->sp = 1;
+    t->ip = start;
+    t->wake_time = vm->now;
+    t->deatharrest_executed = false;
+    t->andor = 0, t->not_flag = false;
+    coop::log("[coop] player %d used /pass: '%s' jumps to its passed block at 0x%X", id, t->name.c_str(), start);
+    vc->SendClientMessage(-1, 0xFFFF00FF, "Mission '%s' passed (/pass).", t->name.c_str());
+}
+
+// /mission: the running mission's thread, where it is and what it waits on.
+void mission_info(int32_t id) {
+    scm::Thread* t = vm ? mission_thread() : nullptr;
+    if (!t) {
+        vc->SendClientMessage(id, 0xFFFF00FF, "No mission is running.");
+        return;
+    }
+    const scm::Instruction in = vm->script.decode(t->ip);
+    vc->SendClientMessage(id, 0xFFFF00FF, "Mission '%s' at 0x%X: %s%s, GOSUB depth %d%s", t->name.c_str(), t->ip,
+                          in.negated ? "NOT " : "", in.info ? in.info->name : "?", t->sp,
+                          t->wake_time > vm->now ? ", in a WAIT" : "");
+    coop::log("[coop] /mission: '%s' at 0x%X (%04X), sp %d, wake %u, now %u", t->name.c_str(), t->ip, in.opcode, t->sp,
+              t->wake_time, vm->now);
+}
+
 uint8_t on_command(int32_t id, const char* text) {
     // "start NAME", "startcutscene NAME [stay]": need the story running (MAIN sets up the globals).
     char word[32] = {}, name[16] = {}, extra[16] = {};
@@ -630,23 +688,104 @@ uint8_t on_command(int32_t id, const char* text) {
         }
         return 1;
     }
+    if (std::strcmp(word, "help") == 0) {   // "help NAME": what /NAME does; each line under VC:MP's 99-character cut
+        static const std::map<std::string, std::vector<const char*>> HELP = {
+            {"commands", {"/commands: lists every command, by who can use it."}},
+            {"help", {"/help NAME: what /NAME does and its arguments."}},
+            {"tp", {"/tp X Y [Z]: teleports you to those coordinates. No Z: onto the ground there",
+                    "(your coop client finds it about 1.5 s after the jump)."}},
+            {"goto", {"/goto: teleports you 2 units behind the leader.",
+                      "/goto ID|NAME: behind that player instead (player id, or part of a nick)."}},
+            {"team", {"/team: every player: id, nick, health, armour, distance to the leader, car, coop client."}},
+            {"objective", {"/objective: shows the last mission text and help box again, to you only."}},
+            {"where", {"/where: the mission's blips (off a mission: the contact points), nearest first,",
+                       "with the area, distance and direction."}},
+            {"fix", {"/fix: repairs the car you are in (health, damage, tyres). Not during a mission."}},
+            {"anim", {"/anim NAME: you play that animation (/anim list shows the names).",
+                      "/anim GROUP ID: any animation by number (reference/animations_vc.txt)."}},
+            {"sound", {"/sound NAME: plays a game sound where you stand (/sound list shows the names).",
+                       "/sound ID: any sound by number (reference/sounds.txt)."}},
+            {"fail", {"/fail (leader): the running mission fails as if the leader died (its own fail path)."}},
+            {"pass", {"/pass (leader): the running mission jumps to its passed block: reward, then cleanup."}},
+            {"mission", {"/mission (leader): the running mission, its address, the command it is on, GOSUB depth."}},
+            {"warp", {"/warp (leader): lists the contact points and radar icons, numbered.",
+                      "/warp N or /warp PLACE (part of the area name): brings the whole team there."}},
+            {"time", {"/time HH [MM] (leader): sets the clock for everyone."}},
+            {"weather", {"/weather 0-5 (leader): 0 sunny, 1 cloudy, 2 rain, 3 fog, 4 extra sunny, 5 hurricane."}},
+            {"health", {"/health (leader): every spawned player's health to 100 (the story's cap)."}},
+            {"armour", {"/armour (leader): every spawned player's armour to 100."}},
+            {"clearpeds", {"/clearpeds (leader): deletes released script peds and ambient peds on every coop client.",
+                           "A running mission's own peds and the players stay."}},
+            {"v", {"/v MODEL: a vehicle of that model 5 units in front of you (debug)."}},
+            {"wep", {"/wep ID [AMMO]: gives you weapon ID with AMMO rounds (default 500)."}},
+            {"pos", {"/pos: your position, heading and world; in a car, its model, health, colours and seat."}},
+            {"leader", {"/leader: shows who leads. /leader ID (leader only): passes the role to player ID."}},
+            {"unstuck", {"/unstuck: gives you back control, the camera and a normal screen."}},
+            {"pickups", {"/pickups: lists the script pickups within 30 units (debug)."}},
+            {"collect", {"/collect: presses the collect button (Tab/Y) once for you (debug)."}},
+            {"coopclients", {"/coopclients: the players who run the coop client."}},
+            {"scm", {"/scm: script state: threads, running mission and its address, leader, command count."}},
+            {"clienttest", {"/clienttest: tests the leader's coop client hooks step by step (PASS/FAIL)."}},
+            {"learnkeys", {"/learnkeys: asks you for one key at a time and writes server/scm/keys.txt."}},
+            {"keylog", {"/keylog: toggles a report of your game-key changes (press one key at a time)."}},
+            {"garages", {"/garages: the garages within 150 units: handle, type, state, distance."}},
+            {"startstory", {"/startstory (leader): starts the story from the intro. Spawn first."}},
+            {"setup", {"/setup (leader): sets the world up as /startstory but skips the intro.",
+                       "Then /start intro or /loadsave. Only before the story is started."}},
+            {"restartstory", {"/restartstory (leader): wipes the world and restarts the story from the intro."}},
+            {"start", {"/start NAME (leader): starts mission NAME (its SCRIPT_NAME, e.g. intro, generl3).",
+                       "Ends the running mission first, without its cleanup. Needs the story running."}},
+            {"startcutscene", {"/startcutscene NAME [stay] (leader): plays cutscene NAME from its setup.",
+                               "stay: players are not moved. Needs the story running."}},
+            {"savegame", {"/savegame [NAME] (leader): saves the coop game. Not during a mission."}},
+            {"loadsave", {"/loadsave [NAME] (leader): loads coop save NAME from your PC (none: your newest).",
+                          "/loadsave server NAME: a server save. /loadsave sp FILE.b: a single player save."}},
+            {"addmoney", {"/addmoney [N] (leader): adds N to your money (default 10000; negative takes)."}},
+            {"setwanted", {"/setwanted 0-6 (leader): the team's wanted level, capped at the story's maximum."}},
+            {"police", {"/police on|off (leader): GTA's own crimes, cops and busted on the clients (default on)."}},
+            {"tpall", {"/tpall (leader): brings every other spawned player around you."}},
+            {"ambient", {"/ambient on [MULT] (leader): GTA's traffic and peds, MULT 0.5-3 (default 1.5).",
+                         "/ambient off: no ambient population."}},
+            {"ped", {"/ped MODEL [MODE [WEAPON]] (leader): a test ped 3 units in front of you.",
+                     "MODE: kill, car, warp, enter or walk. WEAPON: a weapon id for kill."}},
+            {"crowd", {"/crowd N [MODEL] (leader): N test peds around you (model 30 by default). /crowd 0 clears."}},
+            {"pickup", {"/pickup MODEL TYPE [QTY [here]] (leader): a script-style pickup 2 units in front.",
+                        "here: at your feet instead."}},
+            {"garage", {"/garage HANDLE TYPE (leader): retypes a garage, as CHANGE_GARAGE_TYPE (test aid)."}},
+            {"rampage", {"/rampage 0-34 (leader): puts you on rampage N's skull (test aid)."}},
+            {"cleanup", {"/cleanup (leader): runs the end-of-mission cleanup and deletes every script car",
+                         "no player sits in (old saves' stuck cars too). Not during a mission."}},
+        };
+        std::string n = name[0] == '/' ? name + 1 : name;
+        std::transform(n.begin(), n.end(), n.begin(), [](unsigned char c) { return char(std::tolower(c)); });
+        auto it = HELP.find(n);
+        if (words < 2) vc->SendClientMessage(id, 0xFFFF00FF, "Usage: /help NAME (see /commands for the names).");
+        else if (it == HELP.end()) vc->SendClientMessage(id, 0xFF8080FF, "No command /%s. See /commands.", n.c_str());
+        else
+            for (const char* line : it->second) vc->SendClientMessage(id, 0xFFFF00FF, "%s", line);
+        return 1;
+    }
     // Debug and story commands are the leader's (2026-09-28, design rule).
     // /v and /wep are everyone's (2026-09-29, design rule).
     static const std::set<std::string> LEADER_ONLY = {"addmoney", "ped", "pickup", "ambient", "savegame", "loadsave", "crowd",
                                                       "start", "startcutscene", "startstory", "restartstory", "setwanted", "tpall",
-                                                      "garage", "police", "rampage"};
+                                                      "garage", "police", "rampage", "cleanup", "setup", "fail", "pass",
+                                                      "warp", "time", "weather", "health", "armour", "clearpeds", "mission"};
     if (L >= 0 && id != L && LEADER_ONLY.count(word)) {
         vc->SendClientMessage(id, 0xFF8080FF, "Only the leader (player %d) can use /%s.", L, word);
         return 1;
     }
     if (std::strcmp(word, "commands") == 0) {   // each line under VC:MP's 99-character cut
         static const char* const LINES[] = {
-            "Everyone: /commands /tp ID|NAME /v MODEL /wep ID [AMMO] /pos /leader /unstuck",
+            "Everyone: /commands /help NAME /goto [ID|NAME] /tp X Y [Z] /v MODEL /wep ID [AMMO] /pos",
+            "Everyone: /leader /unstuck /team /objective /where /fix /anim NAME|list /sound NAME|list",
             "Everyone (debug): /pickups /collect /coopclients /scm /clienttest /learnkeys /keylog",
-            "Leader: /startstory /restartstory /start NAME /startcutscene NAME [stay] /leader ID",
+            "Leader: /startstory /setup /restartstory /start NAME /startcutscene NAME [stay] /leader ID",
             "Leader: /savegame [NAME] /loadsave /addmoney [N] /setwanted 0-6 /tpall /police on|off",
             "Leader: /ambient on [MULT]|off /ped MODEL [MODE [WEAPON]] /crowd N [MODEL]",
-            "Leader: /pickup MODEL TYPE [QTY [here]] /garage HANDLE TYPE /rampage 0-34",
+            "Leader: /pickup MODEL TYPE [QTY [here]] /garage HANDLE TYPE /rampage 0-34 /cleanup",
+            "Leader: /fail /pass /mission /warp [N|PLACE] /time HH [MM] /weather 0-5 /health /armour",
+            "Leader: /clearpeds",
             "Everyone (debug): /garages",
         };
         for (const char* line : LINES) vc->SendClientMessage(id, 0xFFFF00FF, "%s", line);
@@ -654,6 +793,10 @@ uint8_t on_command(int32_t id, const char* text) {
     }
     if (std::strcmp(word, "rampage") == 0 && world) {   // "rampage N": to skull N (a test aid)
         world->debug_rampage(id, words >= 2 ? std::atoi(name) : -1);
+        return 1;
+    }
+    if (std::strcmp(word, "cleanup") == 0 && world) {
+        world->debug_cleanup(id);
         return 1;
     }
     if (std::strcmp(word, "garages") == 0 && world) {
@@ -664,10 +807,23 @@ uint8_t on_command(int32_t id, const char* text) {
         world->debug_garage_type(id, words >= 2 ? std::atoi(name) : -1, words >= 3 ? std::atoi(extra) : -1);
         return 1;
     }
-    if (std::strcmp(word, "tp") == 0) {   // "tp ID|NAME": you to that player (a player id, or part of a name)
-        const char* arg = text + 2;
+    if (std::strcmp(word, "tp") == 0) {   // "tp X Y [Z]": you to those coordinates; no Z: on the ground there
+        float x, y, z;
+        const int n = std::sscanf(text, "%*s %f %f %f", &x, &y, &z);
+        if (n < 2 || !std::isfinite(x) || !std::isfinite(y) || (n == 3 && !std::isfinite(z))) {
+            vc->SendClientMessage(id, 0xFF8080FF, "Usage: /tp X Y [Z] (no Z: on the ground)");
+        } else if (n == 3) {
+            vc->SetPlayerPosition(id, x, y, z);
+            coop::log("[coop] player %d teleported to (%.1f, %.1f, %.1f)", id, x, y, z);
+        } else if (world) {
+            world->tp_ground(id, x, y);
+        }
+        return 1;
+    }
+    if (std::strcmp(word, "goto") == 0) {   // "goto [ID|NAME]": you to the leader, or to that player (a player id, or part of a name)
+        const char* arg = text + 4;
         while (*arg == ' ') ++arg;
-        int32_t to = -1;
+        int32_t to = !*arg ? L : -1;
         char* end = nullptr;
         const long n = std::strtol(arg, &end, 10);
         if (*arg && end && *end == 0 && vc->IsPlayerConnected(int32_t(n))) to = int32_t(n);
@@ -679,15 +835,69 @@ uint8_t on_command(int32_t id, const char* text) {
             if (a.find(b) != std::string::npos) to = p;
         }
         float x, y, z;
-        if (!*arg) {
-            vc->SendClientMessage(id, 0xFF8080FF, "Usage: /tp ID|NAME");
-        } else if (to < 0 || to == id || !vc->IsPlayerSpawned(to) || vc->GetPlayerPosition(to, &x, &y, &z) != vcmpErrorNone) {
-            vc->SendClientMessage(id, 0xFF8080FF, "No other spawned player matches '%s'.", arg);
+        if (to < 0 || to == id || !vc->IsPlayerSpawned(to) || vc->GetPlayerPosition(to, &x, &y, &z) != vcmpErrorNone) {
+            if (!*arg) vc->SendClientMessage(id, 0xFF8080FF, to == id ? "You are the leader." : "No leader is spawned.");
+            else vc->SendClientMessage(id, 0xFF8080FF, "No other spawned player matches '%s'.", arg);
         } else {
             const float h = vc->GetPlayerHeading(to);   // 2 u behind them
             vc->SetPlayerWorld(id, vc->GetPlayerWorld(to));
             vc->SetPlayerPosition(id, x + 2.0f * std::sin(h), y - 2.0f * std::cos(h), z);
             coop::log("[coop] player %d teleported to player %d", id, to);
+        }
+        return 1;
+    }
+    const char* rest = text + std::strlen(word);   // the text after the command word
+    while (*rest == ' ') ++rest;
+    if (world) {
+        if (std::strcmp(word, "fail") == 0) return world->debug_fail(id), 1;
+        if (std::strcmp(word, "clearpeds") == 0) return world->debug_clearpeds(id), 1;
+        if (std::strcmp(word, "objective") == 0) return world->debug_objective(id), 1;
+        if (std::strcmp(word, "where") == 0) return world->debug_where(id), 1;
+        if (std::strcmp(word, "warp") == 0) return world->debug_warp(id, rest), 1;
+        if (std::strcmp(word, "team") == 0) return world->debug_team(id), 1;
+        if (std::strcmp(word, "anim") == 0) return world->debug_anim(id, words >= 2 ? name : "", words >= 3 ? extra : ""), 1;
+        if (std::strcmp(word, "sound") == 0) return world->debug_sound(id, words >= 2 ? name : ""), 1;
+    }
+    if (std::strcmp(word, "pass") == 0) return pass_mission(id), 1;
+    if (std::strcmp(word, "mission") == 0) return mission_info(id), 1;
+    if (std::strcmp(word, "time") == 0) {   // "time HH [MM]": the clock for everyone
+        const int32_t hour = std::atoi(name), minute = words >= 3 ? std::atoi(extra) : 0;
+        if (words < 2 || hour < 0 || hour > 23 || minute < 0 || minute > 59) {
+            vc->SendClientMessage(id, 0xFF8080FF, "Usage: /time HH [MM] (now %02d:%02d)", vc->GetHour(), vc->GetMinute());
+        } else {
+            vc->SetHour(hour), vc->SetMinute(minute);
+            vc->SendClientMessage(-1, 0xFFFF00FF, "Time %02d:%02d.", hour, minute);
+        }
+        return 1;
+    }
+    if (std::strcmp(word, "weather") == 0) {   // "weather N": 0 sunny .. 5 (VC's weather types)
+        const int32_t w = std::atoi(name);
+        if (words < 2 || w < 0 || w > 5) {
+            vc->SendClientMessage(id, 0xFF8080FF, "Usage: /weather 0-5 (0 sunny, 1 cloudy, 2 rain, 3 fog, 4 extra sunny, 5 hurricane)");
+        } else {
+            vc->SetWeather(w);
+            vc->SendClientMessage(-1, 0xFFFF00FF, "Weather %d.", w);
+        }
+        return 1;
+    }
+    if (std::strcmp(word, "health") == 0 || std::strcmp(word, "armour") == 0) {   // the team to 100 (the story's cap)
+        const bool armour = word[0] == 'a';
+        for (int32_t p = 0; p < int32_t(vc->GetMaxPlayers()); ++p)
+            if (vc->IsPlayerSpawned(p)) armour ? vc->SetPlayerArmour(p, 100.0f) : vc->SetPlayerHealth(p, 100.0f);
+        vc->SendClientMessage(-1, 0xFFFF00FF, "Team %s at 100.", armour ? "armour" : "health");
+        return 1;
+    }
+    if (std::strcmp(word, "fix") == 0) {   // "fix": your car repaired (not during a mission)
+        const int32_t v = vc->GetPlayerVehicleId(id);
+        if (v <= 0 || vc->GetPlayerInVehicleStatus(id) != vcmpPlayerVehicleIn) {
+            vc->SendClientMessage(id, 0xFF8080FF, "Get in a car first.");
+        } else if (vm && (vm->mission_running || mission_thread())) {
+            vc->SendClientMessage(id, 0xFF8080FF, "/fix: not during a mission.");
+        } else {
+            vc->SetVehicleHealth(v, 1000.0f);
+            vc->SetVehicleDamageData(v, 0);
+            for (int32_t tyre = 0; tyre < 4; ++tyre) vc->SetVehicleTyreStatus(v, tyre, 0);
+            vc->SendClientMessage(id, 0xFFFF00FF, "Car repaired.");
         }
         return 1;
     }
@@ -823,17 +1033,21 @@ uint8_t on_command(int32_t id, const char* text) {
                                   v, vc->GetVehicleModel(v), vx, vy, vz, std::fmod(rz * DEG + 360.0f, 360.0f), vc->GetVehicleHealth(v), c1,
                                   c2, vc->GetPlayerInVehicleSlot(id));
         }
-    } else if (std::strcmp(text, "startstory") == 0) {
+    } else if (std::strcmp(text, "startstory") == 0 || std::strcmp(text, "setup") == 0) {
+        // /setup: MAIN sets the world up as /startstory, without the intro
+        // (then /start intro or /loadsave).
+        const bool setup = text[1] == 'e';
         if (!vm) {
             vc->SendClientMessage(id, 0xFF8080FF, "main.scm is not loaded");
         } else if (story_started) {
             vc->SendClientMessage(id, 0xFFFF00FF, "The story is already running.");
         } else if (!vc->IsPlayerSpawned(id)) {
-            vc->SendClientMessage(id, 0xFFFF00FF, "Spawn first, then /startstory.");
+            vc->SendClientMessage(id, 0xFFFF00FF, "Spawn first, then /%s.", text);
         } else {
             story_started = true;
-            coop::log("[coop] player %d started the story", id);
-            vc->SendClientMessage(-1, 0xFFFF00FF, "The story has started.");
+            if (setup) vm->skip_launch = 1;
+            coop::log("[coop] player %d %s", id, setup ? "set the world up (/setup, no intro)" : "started the story");
+            vc->SendClientMessage(-1, 0xFFFF00FF, setup ? "World set up, no intro: /start intro or /loadsave." : "The story has started.");
         }
     } else if (std::strcmp(text, "restartstory") == 0) {
         restart_story(id);
