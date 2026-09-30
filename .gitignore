@@ -1,0 +1,34 @@
+# Build outputs
+client/bin/
+plugin/bin/
+server/plugins/
+*.obj
+*.o
+__pycache__/
+
+# Local settings (paths on this machine)
+client/local.bat
+.claude/
+
+# Third-party files (see THIRD_PARTY.md): never committed
+plugin/sdk/
+reference/
+server/server64.exe
+server/server.conf
+server/scm/main.scm
+server/scm/american.gxt
+server/scm/*.zon
+server/scm/models.txt
+server/scm/vehicle_base.txt
+
+# Runtime data
+server/*log*.txt
+server/saves/
+logs_saved/
+*.dmp
+
+# Local dev scripts and working docs (not published yet)
+client/play1.bat
+client/play2.bat
+client/launch2.bat
+docs/

@@ -1,0 +1,83 @@
+<Settings>
+<ServerName>VC Coop</ServerName>
+<Password></Password>
+<FriendlyFire>false</FriendlyFire>
+<ShowOnRadar>true</ShowOnRadar>
+<WeatherDefault>0</WeatherDefault>
+<HourDefault>8</HourDefault>
+<MinuteDefault>0</MinuteDefault>
+<TimeRate>1000</TimeRate>
+
+<!-- The story's start point (VICE CITY STORY: INTRO); a ped's centre is 1.0 above its feet -->
+<!--PlayerPos x="83.0" y="-849.8" z="10.3" -->
+<!--CamPos x="87.0" y="-845.8" z="11.3" -->
+<!--CamLook x="83.0" y="-849.8" z="9.3" -->
+
+<!-- Spawn screen: facing 238.1 (script degrees, forward = (-sin, cos)); the camera
+     4 u in front of him, low, looking up at his head (world 1 is the default) -->
+<PlayerPos x="595.48" y="-1772.52" z="8.54" angle="238.1"/>
+<CamPos x="598.88" y="-1774.63" z="8.6"/>
+<CamLook x="595.48" y="-1772.52" z="9.2"/>
+
+<WorldBoundaries MaxX="5000.0" MinX="-5000.0" MaxY="5000.0" MinY="-5000.0"/>
+
+<!-- R2 Features -->
+<SyncFrameLimiter>false</SyncFrameLimiter>
+<FrameLimiter>false</FrameLimiter>
+<TaxiBoostJump>false</TaxiBoostJump>
+<DriveOnWater>false</DriveOnWater>
+<FastSwitch>true</FastSwitch>
+<DisableDriveBy>false</DisableDriveBy>
+<PerfectHandling>false</PerfectHandling>
+<FlyingCars>false</FlyingCars>
+<JumpSwitch>false</JumpSwitch>
+<DeathMessages>true</DeathMessages>
+
+<Gravity>0.008</Gravity>
+<GameSpeed>1.0</GameSpeed>
+<WaterLevel>6.0</WaterLevel>
+
+<!-- 04 Settings -->
+<ShootInAir>false</ShootInAir>
+<JoinMessages>true</JoinMessages>
+<ShowNametags>true</ShowNametags>
+<StuntBike>false</StuntBike>
+</Settings>
+
+<!-- Classes: Tommy (skin 0), no weapons (the story hands them out) -->
+<Class team="0" skin="0" x="83.0" y="-849.8" z="10.3" angle="0.0"/>
+<Class team="1" skin="61" x="83.0" y="-849.8" z="10.3" angle="0.0"/>
+<Class team="2" skin="93" x="83.0" y="-849.8" z="10.3" angle="0.0"/>
+<Class team="3" skin="1" x="83.0" y="-849.8" z="10.3" angle="0.0"/>
+<Class team="4" skin="6" x="83.0" y="-849.8" z="10.3" angle="0.0"/>
+<Class team="5" skin="28" x="83.0" y="-849.8" z="10.3" angle="0.0"/>
+<Class team="6" skin="83" x="83.0" y="-849.8" z="10.3" angle="0.0"/>
+<Class team="7" skin="86" x="83.0" y="-849.8" z="10.3" angle="0.0"/>
+<Class team="8" skin="157" x="83.0" y="-849.8" z="10.3" angle="0.0"/>
+<Class team="9" skin="110" x="83.0" y="-849.8" z="10.3" angle="0.0"/>
+<Class team="10" skin="116" x="83.0" y="-849.8" z="10.3" angle="0.0"/>
+<Class team="11" skin="115" x="83.0" y="-849.8" z="10.3" angle="0.0"/>
+<Class team="12" skin="113" x="83.0" y="-849.8" z="10.3" angle="0.0"/>
+<Class team="13" skin="109" x="83.0" y="-849.8" z="10.3" angle="0.0"/>
+<Class team="14" skin="107" x="83.0" y="-849.8" z="10.3" angle="0.0"/>
+<Class team="15" skin="186" x="83.0" y="-849.8" z="10.3" angle="0.0"/>
+<Class team="16" skin="126" x="83.0" y="-849.8" z="10.3" angle="0.0"/>
+<Class team="17" skin="122" x="83.0" y="-849.8" z="10.3" angle="0.0"/>
+<Class team="18" skin="111" x="83.0" y="-849.8" z="10.3" angle="0.0"/>
+<Class team="19" skin="112" x="83.0" y="-849.8" z="10.3" angle="0.0"/>
+<Class team="20" skin="119" x="83.0" y="-849.8" z="10.3" angle="0.0"/>
+<Class team="21" skin="108" x="83.0" y="-849.8" z="10.3" angle="0.0"/>
+<Class team="22" skin="127" x="83.0" y="-849.8" z="10.3" angle="0.0"/>
+<Class team="23" skin="140" x="83.0" y="-849.8" z="10.3" angle="0.0"/>
+<Class team="24" skin="80" x="83.0" y="-849.8" z="10.3" angle="0.0"/>
+<Class team="25" skin="77" x="83.0" y="-849.8" z="10.3" angle="0.0"/>
+<Class team="26" skin="185" x="83.0" y="-849.8" z="10.3" angle="0.0"/>
+<Class team="27" skin="180" x="83.0" y="-849.8" z="10.3" angle="0.0"/>
+
+
+
+<!-- Vehicles -->
+<!-- This is the new format ! -->
+<!--<Vehicle model="" x="" y="" z="" rotx="" roty="" rotz="" col1="" col2="" world="" />-->
+<!--<Pickup model="" x="" y="" z="" world="" />-->
+

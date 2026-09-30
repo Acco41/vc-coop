@@ -1,0 +1,3 @@
+@echo off
+rem Copy to local.bat (not in git) and set the path of your GTA Vice City 1.0 exe.
+set "VC_GAME_EXE=C:\Games\GTA Vice City\gta-vc.exe"

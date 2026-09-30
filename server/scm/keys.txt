@@ -1,0 +1,17 @@
+# Pad button -> input. "button bits" = VC:MP game key mask (learned with
+# /learnkeys); "button vk CODE" = keyboard key bound on the server (Windows
+# virtual-key code, decimal) for keys the game-key sync does not carry.
+100 8192    # MOVE LEFT
+10 8192    # MOVE LEFT
+101 4096    # MOVE RIGHT
+11 4096    # MOVE RIGHT
+102 32768    # MOVE FORWARD
+103 16384    # MOVE BACKWARD
+16 1024    # SPRINT
+14 128    # JUMP
+17 64    # ATTACK / FIRE
+15 vk 70    # ENTER VEHICLE: F
+15 vk 13    # ENTER VEHICLE: Enter
+4 vk 9    # COLLECT PICKUP (buy property): Tab, PED_ANSWER_PHONE
+4 vk 89    # COLLECT PICKUP / ANSWER PHONE: Y (VC:MP keeps Tab for itself)
+19 vk 20    # SUB-MISSION (taxi, paramedic, firefighter, vigilante): Caps Lock
