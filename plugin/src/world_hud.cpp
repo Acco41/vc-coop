@@ -29,8 +29,12 @@ bool World::entity_pos(int32_t h, float& x, float& y, float& z) {
     if (h == PLAYER_CHAR) return pos_of(leader(), x, y, z);
     if (int32_t v = vehicle(h); v >= 0) return vc_->GetVehiclePosition(v, &x, &y, &z) == vcmpErrorNone;
     if (int32_t o = object(h); o >= 0) return vc_->GetObjectPosition(o, &x, &y, &z) == vcmpErrorNone;
-    if (auto it = pickups_.find(h); it != pickups_.end()) {
+    if (auto it = pickups_.find(h); it != pickups_.end()) {   // a taken one waits hidden: no blip [SP: it dies with the object]
         x = it->second.x, y = it->second.y, z = it->second.z;
+        return !it->second.hidden && !it->second.parked;
+    }
+    if (auto it = ped_pos_.find(h); it != ped_pos_.end() && client_peds_.count(h)) {
+        x = it->second[0], y = it->second[1], z = it->second[2];
         return true;
     }
     if (auto it = chars_.find(h); it != chars_.end()) {
@@ -107,13 +111,17 @@ bool World::needs_checkpoint() {
     return false;
 }
 
+// The coop clients draw the table with their own game's CRadar (BLIPS); a VC:MP
+// coord blip and checkpoint stand in only while a player lacks the coop client
+// (as the checkpoints already did), else both would show.
 void World::show_blip(Blip& b) {
     if (b.index >= 0) vc_->DestroyCoordBlip(b.index);
     b.index = -1;
     if (b.checkpoint >= 0) vc_->DeleteCheckPoint(b.checkpoint);
     b.checkpoint = -1;
     if (b.kind != 0 && !entity_pos(b.target, b.x, b.y, b.z)) return;
-    uint32_t colour = BLIP_COLOURS[std::clamp(b.colour, 0, 6)];
+    if (!needs_checkpoint() || blip_hidden(b)) return;
+    const uint32_t colour = (b.dim ? BLIP_DIM_COLOURS : BLIP_COLOURS)[std::clamp(b.colour, 0, 6)];
     if ((b.display & 2) && (!b.short_range || blip_near_player(b)))
         b.index = vc_->CreateCoordBlip(-1, WORLD_ID, b.x, b.y, b.z, b.scale, colour, b.sprite);
     if (b.kind != 0) return;
@@ -122,6 +130,55 @@ void World::show_blip(Blip& b) {
     if (needs_checkpoint() && (b.display & 1))
         b.checkpoint = vc_->CreateCheckPoint(-1, WORLD_ID, 0, b.x, b.y, b.z, uint8_t(colour >> 24),
                                               uint8_t(colour >> 16), uint8_t(colour >> 8), 120, BLIP_MARKER_RADIUS);
+}
+
+// Once a second: the stand-in follows its entity (recreated only after 5 u, not
+// every second) and the short-range and mission rules.
+void World::refresh_blip(Blip& b) {
+    float x = b.x, y = b.y, z = b.z;
+    const bool have = b.kind == 0 || entity_pos(b.target, x, y, z);
+    const bool want = needs_checkpoint() && have && !blip_hidden(b) && (b.display & 2) && (!b.short_range || blip_near_player(b));
+    if (want != (b.index >= 0) || (want && std::hypot(x - b.x, y - b.y) > 5.0f)) show_blip(b);
+}
+
+// BLIPS (RADAR_RESEARCH §4.4): the whole table, as each coop client should draw
+// it. Hidden blips (a contact point on a mission, a taken pickup, an entity the
+// server cannot place) are left out. Sent on a change, at most 4 times a
+// second, and every 2 s in case a client missed one.
+void World::send_blips(int32_t to) {
+    std::string out(1, '\0');
+    int n = 0;
+    for (const auto& [h, b] : blips_) {
+        float x = b.x, y = b.y, z = b.z;
+        if (blip_hidden(b) || (b.kind != 0 && !entity_pos(b.target, x, y, z))) continue;
+        uint8_t kind = b.kind == 0 ? (b.contact ? 1 : 0) : b.kind == 1 ? 2 : b.kind == 2 ? 3 : 4;
+        uint8_t bits = uint8_t((b.short_range ? 1 : 0) | (b.dim ? 2 : 0));
+        uint32_t target = 0;
+        if (b.kind == 1) {
+            target = uint32_t(VEHICLE_BASE + vehicle(b.target));   // the server id, as the clients' +0x1D2 stamp
+        } else if (b.kind == 2 && b.target == PLAYER_CHAR) {
+            kind = 4;   // ponytail: the player as a coord blip at his position (VC:MP's own lookup owns player peds)
+        } else if (b.kind == 2) {
+            target = b.key;
+            if (auto s = shadow_.find(target); s == shadow_.end() || s->second != b.target)   // the variable moved on: find the ped's key
+                for (const auto& [k, v] : shadow_)
+                    if (v == b.target) target = k;
+        }
+        if (n == 255) break;
+        ++n;
+        put(out, uint32_t(h)), out += char(kind), out += char(bits), out += char(b.display), out += char(b.colour);
+        out += char(b.scale), out += char(b.sprite), put(out, uint16_t(0)), put(out, target), put(out, x), put(out, y), put(out, z);
+        put(out, uint32_t(0));
+    }
+    out[0] = char(n);
+    if (to >= 0) return send_client(to, coop_protocol::BLIPS, out);
+    if (out == blips_sent_ ? now_ - blips_sent_at_ < 2000 : now_ - blips_sent_at_ < 250) return;
+    if (out.size() != 1 + size_t(n) * coop_protocol::BLIP_RECORD) {
+        static bool said = false;
+        if (!said) said = true, log("[coop] BLIPS: %zu bytes for %d blips, expected %d each", out.size(), n, coop_protocol::BLIP_RECORD);
+    }
+    blips_sent_ = out, blips_sent_at_ = now_;
+    send_all(coop_protocol::BLIPS, out);
 }
 
 // The game draws a short-range blip (the shops) only inside the radar circle
@@ -158,9 +215,12 @@ void World::draw_sphere(float x, float y, float z, float r) {
 std::optional<bool> World::call_hud(scm::Thread& t, const scm::Instruction& ins, [[maybe_unused]] int32_t L) {
     CALL_LOCALS
     switch (ins.opcode) {
-    case 0x0161: {                                                // ADD_BLIP_FOR_CAR_OLD: car, colour, display
-        Blip b{1};
-        b.target = I(0), b.colour = I(1), b.display = I(2);
+    case 0x0161: case 0x0162: {                                   // ADD_BLIP_FOR_CAR/CHAR_OLD: entity, colour, display
+        // [SP SetEntityBlip: the colour argument is dropped, always yellow]
+        Blip b{ins.opcode == 0x0161 ? 1 : 2};
+        b.target = I(0), b.colour = 4, b.display = I(2);
+        if (b.kind == 2 && (A[0].type == scm::GLOBAL_VAR || A[0].type == scm::LOCAL_VAR))
+            b.key = A[0].type == scm::GLOBAL_VAR ? uint32_t(A[0].i) : 0x80000000u | t.id << 5 | uint32_t(A[0].i);
         const int32_t h = record();
         show_blip(blips_[h] = b);
         out_i(3, h);
@@ -203,9 +263,8 @@ std::optional<bool> World::call_hud(scm::Thread& t, const scm::Instruction& ins,
         b.short_range = ins.opcode == 0x04CE || ins.opcode == 0x0570;
         b.x = F(0), b.y = F(1), b.z = F(2);
         size_t out = 3;
-        if (ins.opcode == 0x0167) b.colour = I(3), out = 5;
-        else if (ins.opcode == 0x0189) b.colour = 2;
-        else if (ins.opcode != 0x018A) b.sprite = I(3), out = 4, b.scale = 1;
+        if (ins.opcode == 0x0167) b.display = I(4), out = 5;   // [SP SetCoordBlip: the colour argument is dropped, magenta]
+        else if (ins.opcode != 0x018A && ins.opcode != 0x0189) b.sprite = I(3), out = 4, b.scale = 1;   // the sprite variants
         int32_t h = record();
         show_blip(blips_[h] = b);
         out_i(out, h);
@@ -214,7 +273,9 @@ std::optional<bool> World::call_hud(scm::Thread& t, const scm::Instruction& ins,
     case 0x0186: case 0x0187: case 0x0188: case 0x03DC: {         // ADD_BLIP_FOR_CAR/CHAR/OBJECT/PICKUP
         Blip b{ins.opcode == 0x0186 ? 1 : ins.opcode == 0x0187 ? 2 : ins.opcode == 0x0188 ? 3 : 4};
         b.target = I(0);
-        b.colour = b.kind == 1 ? 2 : b.kind == 2 ? 0 : 1;
+        b.colour = 4;   // [SP SetEntityBlip: yellow]
+        if (b.kind == 2 && (A[0].type == scm::GLOBAL_VAR || A[0].type == scm::LOCAL_VAR))
+            b.key = A[0].type == scm::GLOBAL_VAR ? uint32_t(A[0].i) : 0x80000000u | t.id << 5 | uint32_t(A[0].i);
         int32_t h = record();
         show_blip(blips_[h] = b);
         out_i(1, h);
@@ -242,7 +303,11 @@ std::optional<bool> World::call_hud(scm::Thread& t, const scm::Instruction& ins,
         if (it != blips_.end()) it->second.display = I(1), show_blip(it->second);
         return false;
     }
-    case 0x0166: return false;                                    // DIM_BLIP
+    case 0x0166: {                                                // DIM_BLIP: 1 = dim
+        auto it = blips_.find(I(0));
+        if (it != blips_.end()) it->second.dim = I(1) == 1, show_blip(it->second);
+        return false;
+    }
 
     // -- spheres --------------------------------------------------------------
     case 0x03BC: {                                                // ADD_SPHERE

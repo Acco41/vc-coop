@@ -199,7 +199,7 @@ void World::update_garages() {
     send_garages(-1, false);
 }
 
-void World::on_client_hello(int32_t p) { send_garages(p, true), send_wanted(p); }
+void World::on_client_hello(int32_t p) { send_garages(p, true), send_wanted(p), send_blips(p); }
 
 // A client's own Pay'n'Spray (type 5 there) resprayed its player's car. The
 // game took the money and cleared the stars locally, but VC:MP's money and

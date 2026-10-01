@@ -80,6 +80,8 @@ inline int32_t weapon_for_model(int32_t model) {
 // CRadar::GetRadarTraceColour, bright variants. [SP]
 inline constexpr uint32_t BLIP_COLOURS[] = {0x712B49FF, 0x5FA06AFF, 0x80A7F3FF, 0xE1E1E1FF,
                                      0xFFFF00FF, 0xFF00FFFF, 0x00FFFFFF};
+inline constexpr uint32_t BLIP_DIM_COLOURS[] = {0x7F0000FF, 0x007F00FF, 0x00007FFF, 0x7F7F7FFF,   // the dim ones [SP]
+                                         0x7F7F00FF, 0x7F007FFF, 0x007F7FFF};
 
 // VC:MP 0x6B message types, from the client's vcmp+0xFBA20: 0 = help box
 // (CHud::SetHelpMessage), 1 = subtitle, 3..9 = big message styles 0..6.
@@ -266,7 +268,6 @@ inline bool journal_body_ok(const std::string& b, std::string* key = nullptr) {
     }
     return true;
 }
-inline const std::set<uint16_t> BLIP_COMMANDS = {0x0164, 0x0165, 0x0166, 0x0168, 0x018B};   // REMOVE, COLOUR, DIM, SCALE, DISPLAY
 
 // Vehicle model classification for IS_PLAYER_IN_TAXI/ANY_BOAT/FLYING_VEHICLE
 // and IS_CHAR_IN_ANY_POLICE_VEHICLE below. Ids from the game's model index

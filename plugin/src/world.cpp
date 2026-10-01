@@ -221,6 +221,20 @@ void World::on_player_death(int32_t player) {
     }
 }
 
+// Busted (2026-10-01): the client's game restarted its player at a police
+// station at 100 HP with no VC:MP respawn, and the server kept the last reported
+// HP. The leader's arrest fails the mission and clears the stars, as his death
+// does (SP's death-arrest; ArrestPlayer's restart Resets the wanted level).
+void World::on_player_busted(int32_t player) {
+    vc_->SetPlayerHealth(player, 100.0f);
+    log("[coop] player %d busted: health 100 on the server", player);
+    if (player != leader_) return;
+    const std::string failed = vm_.deatharrest();
+    if (!failed.empty()) log("[coop] leader %d busted: mission '%s' failed (death-arrest)", player, failed.c_str());
+    set_team_wanted(0, "the leader was busted");
+    respray_wanted_ = 0, respray_at_ = 0;
+}
+
 // VC:MP gives a left player's id to the next one: nothing of his carries over.
 void World::on_player_disconnect(int32_t player) {
     died_at_.erase(player), respawn_near_leader_.erase(player);
@@ -407,21 +421,15 @@ void World::frame(uint32_t now_ms) {
         } else {
             ++it;
         }
-    // Entity blips follow their entity. ponytail: recreated once a second,
-    // move the stock blip in place if the flicker shows.
+    send_blips();
+    // VC:MP's stand-in blips follow their entity (refresh_blip).
     if (now_ms - blips_refreshed_ >= 1000) {
         blips_refreshed_ = now_ms;
         // A request whose thread ended (a mission killed) is never answered for it.
         std::erase_if(pending_, [&](const auto& e) {
             return std::none_of(vm_.threads.begin(), vm_.threads.end(), [&](const auto& t) { return t->alive && t->id == e.first; });
         });
-        for (auto& [h, b] : blips_)
-            if (b.kind != 0) show_blip(b);
-            else if (b.short_range && (b.display & 2) && blip_near_player(b) != (b.index >= 0)) {
-                if (b.index >= 0) vc_->DestroyCoordBlip(b.index), b.index = -1;
-                else b.index = vc_->CreateCoordBlip(-1, WORLD_ID, b.x, b.y, b.z, b.scale,
-                                                    BLIP_COLOURS[std::clamp(b.colour, 0, 6)], b.sprite);
-            }
+        for (auto& [h, b] : blips_) refresh_blip(b);
         // Whether the VC:MP checkpoint is needed changes when a player joins or
         // leaves, and a coord blip is never refreshed, so it was possible to see
         // both the checkpoint and the client's own cylinder.

@@ -604,8 +604,8 @@ void World::debug_team(int32_t player) {
         const int32_t v = in_car(int32_t(p)) ? vc_->GetPlayerVehicleId(int32_t(p)) : -1;
         char car[24] = "on foot";
         if (v >= 0) std::snprintf(car, sizeof car, "car model %d", vc_->GetVehicleModel(v));
-        vc_->SendClientMessage(player, 0xFFFF00FF, "%u %.24s: hp %.0f ar %.0f, %s, %s, %s", p, nick, vc_->GetPlayerHealth(int32_t(p)),
-                               vc_->GetPlayerArmour(int32_t(p)), where, car,
+        vc_->SendClientMessage(player, 0xFFFF00FF, "%u %.24s: hp %.0f ar %.0f, team %d, %s, %s, %s", p, nick,
+                               vc_->GetPlayerHealth(int32_t(p)), vc_->GetPlayerArmour(int32_t(p)), vc_->GetPlayerTeam(int32_t(p)), where, car,
                                coop_clients && coop_clients->count(int32_t(p)) ? "coop" : "no coop");
     }
 }

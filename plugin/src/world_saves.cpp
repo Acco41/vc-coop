@@ -77,6 +77,28 @@ void World::save_state(std::string& w, std::string& j) {
     }
     put(w, n), w += objects;
     for (uint32_t bits : cars_collected_) put(w, bits);   // 2026-09-29; older saves end before it
+    // Cars parked in a hideout (SP aCarsInSafeHouses; 2026-10-01: a car left in
+    // El Swanko Casa's garage was gone after a load, which deletes every car).
+    // Older saves end before this list.
+    std::string parked;
+    n = 0;
+    for (int32_t v = 0; v < 1000; ++v) {
+        float x, y, z, rx, ry, rz;
+        int32_t c1, c2;
+        if ((script_cars_.count(v) && !unneeded_cars_.count(v)) || mission_cars_.count(v) || !vc_->CheckEntityExists(vcmpEntityPoolVehicle, v) ||
+            vc_->GetVehiclePosition(v, &x, &y, &z) != vcmpErrorNone || vc_->GetVehicleRotationEuler(v, &rx, &ry, &rz) != vcmpErrorNone ||
+            vc_->GetVehicleColour(v, &c1, &c2) != vcmpErrorNone)
+            continue;
+        bool in_hideout = false;
+        for (const auto& [h, g] : garages_)
+            in_hideout |= ((g.type >= 16 && g.type <= 18) || (g.type >= 24 && g.type <= 32)) && g.inside(x, y, z, 0.0f);
+        if (!in_hideout) continue;
+        put(parked, vc_->GetVehicleModel(v)), put(parked, x), put(parked, y), put(parked, z), put(parked, rz);
+        put(parked, c1), put(parked, c2);
+        ++n;
+    }
+    put(w, n), w += parked;
+    if (n) log("[coop] save: %u cars parked in hideouts", n);
 
     put(j, uint32_t(journal_.size()));
     for (const auto& [k, body] : journal_) put(j, uint16_t(body.size())), j += body;
@@ -186,9 +208,16 @@ bool World::load_state(const std::string& wrld, const std::string& jrnl, uint32_
         objects.push_back(s);
     }
     std::array<uint32_t, 4> collected_cars{};   // Sunshine Autos' lists: absent from saves before 2026-09-29
-    if (r.ok && r.n - r.at == 16)
+    if (r.ok && r.n - r.at >= 16)
         for (uint32_t& bits : collected_cars)
             if ((bits = r.get<uint32_t>()) > 0x3F) return fail("bad import list");
+    std::vector<Saved> parked;   // cars in hideouts: absent from saves before 2026-10-01
+    for (uint32_t i = 0, c = r.ok && r.at < r.n ? count(100) : 0; i < c; ++i) {
+        Saved s{0, r.get<int32_t>(), r.get<float>(), r.get<float>(), r.get<float>(), 0, 0, r.get<float>(),
+                r.get<int32_t>(), r.get<int32_t>()};
+        if (r.ok && (s.model < 130 || s.model > 236 || !finite({s.x, s.y, s.z, s.rz}))) return fail("bad parked car");
+        parked.push_back(s);
+    }
     if (!r.ok || r.at != r.n) return fail(r.ok ? "trailing bytes" : "truncated");
 
     Reader jr(jrnl);
@@ -268,6 +297,9 @@ bool World::load_state(const std::string& wrld, const std::string& jrnl, uint32_
     for (auto& [h, g] : cargens_)
         if (spawned.count(h) && g.model > 0)
             g.vehicle = create_vehicle(g.model, WORLD_ID, g.x, g.y, g.z + vehicle_base_[g.model], g.heading * DEG2RAD, g.c1, g.c2);
+    for (const Saved& s : parked)
+        if (create_vehicle(s.model, WORLD_ID, s.x, s.y, s.z, s.rz, s.c1, s.c2) < 0)
+            log("[coop] load: could not create the parked car (model %d)", s.model);
     // Pickups keep their handles under whatever server id they get now.
     for (auto& [h, p] : pickups) {
         p.id = vc_->CreatePickup(p.model, p.hidden ? HIDDEN_PICKUP_WORLD : WORLD_ID, p.quantity, p.x, p.y, p.z, 255, 0);
@@ -281,9 +313,9 @@ bool World::load_state(const std::string& wrld, const std::string& jrnl, uint32_
     blips_ = blips;   // after the entities, so entity blips find their target
     for (auto& [h, b] : blips_) show_blip(b);
     log("[coop] load: world restored: %zu pickups, %zu blips, %zu car generators (%zu spawned), %zu garages, %zu objects, "
-        "%zu cars, %zu journal entries",
+        "%zu cars, %zu parked in hideouts, %zu journal entries",
         pickups_.size(), blips_.size(), cargens_.size(), spawned.size(), garages_.size(), objects.size(), cars.size(),
-        journal_.size());
+        parked.size(), journal_.size());
     return true;
 }
 

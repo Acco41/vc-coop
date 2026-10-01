@@ -855,6 +855,8 @@ bool install_vehicle_status_hook() {
 }
 
 extern "C" void __cdecl coop_frame();   // our per-frame work (story markers), defined below
+void blips_frame();                       // the server's blips (BLIPS), defined below
+void set_blips(const uint8_t* p, uint32_t size);
 
 bool install_area_hook() {
     auto site = reinterpret_cast<uint8_t*>(base + VCMP_AREA_CMP);
@@ -1525,6 +1527,84 @@ bool patch_threat_scan_null() {
     return true;
 }
 
+// 2026-10-01 (police heli at 4 stars, BJSmith connected but not spawned): the
+// leader's game crashed at vcmp+0xE5340 `mov dl,[eax+0x75]`, eax 0. There VC:MP
+// looks up a ped's player record by its +0x36A id (1..100) and takes it only
+// if the record's byte +0x30 is 0; else eax = 0 and the read faults. An id
+// over 100 gives ecx = 0 and faults one line earlier. A SWAT ped from the heli
+// carried a stale id (the allocation stamp was only on with /ambient on) that
+// named the unspawned player. The 17 bytes from vcmp+0xE5338 go to a stub
+// that answers dl = 0 (the branch VC:MP's own `xor dl,dl` gives) for a missing
+// record; eax is rewritten at vcmp+0xE5353, so it is not kept.
+bool patch_player_record_null() {
+    auto site = reinterpret_cast<uint8_t*>(base + 0xE5338);
+    static const uint8_t disk[] = {0x33, 0xC0, 0x38, 0x41, 0x30, 0x0F, 0x44, 0xC1, 0x8A, 0x50, 0x75,
+                                   0xC0, 0xEA, 0x02, 0x80, 0xE2, 0x01, 0xEB, 0x02, 0x32, 0xD2};
+    if (std::memcmp(site, disk, sizeof disk) != 0) return false;
+    auto stub = alloc_code(32);
+    if (!stub) return false;
+    static const uint8_t code[] = {0x85, 0xC9, 0x74, 0x11,               // test ecx,ecx; jz none
+                                   0x80, 0x79, 0x30, 0x00, 0x75, 0x0B,   // cmp byte [ecx+0x30],0; jne none
+                                   0x8A, 0x51, 0x75,                     // mov dl,[ecx+0x75]
+                                   0xC0, 0xEA, 0x02, 0x80, 0xE2, 0x01,   // shr dl,2; and dl,1
+                                   0xEB, 0x02,                           // jmp back
+                                   0x32, 0xD2};                          // none: xor dl,dl
+    std::memcpy(stub, code, sizeof code);
+    uint8_t* j = stub + sizeof code;   // back: jmp vcmp+0xE534D
+    j[0] = 0xE9;
+    int32_t rel = int32_t(uintptr_t(site + 0x15) - uintptr_t(j + 5));
+    std::memcpy(j + 1, &rel, 4);
+    uint8_t jump[17];
+    std::memset(jump, 0x90, sizeof jump);
+    jump[0] = 0xE9;
+    rel = int32_t(uintptr_t(stub) - uintptr_t(site + 5));
+    std::memcpy(jump + 1, &rel, 4);
+    write_code(uintptr_t(site), jump, sizeof jump);
+    return true;
+}
+
+// Burning cars that never blow up (2026-10-01: cop cars burned for ever).
+// CAutomobile::ProcessControl calls BlowUpCar (vtable call at 0x598C6D) once a
+// burning car's fire timer passes 5000 ms; VC:MP jumps over that call at
+// 0x598C62 to report the explosion to its server instead (vcmp+0x118B10), so a
+// car the server does not know (server id 0 at +0x1D2: cop cars, roadblocks)
+// burns on. The jump goes to a stub: server id 0 runs the game's own call,
+// any other id takes VC:MP's jump. The culprit field and the vtable slot are
+// read from live instructions (0x59C376 `mov ecx,[ebx+disp]`, 0x598C6D
+// `call [ebx+disp]`), as VC:MP may move them.
+bool patch_local_car_blowup() {
+    auto site = reinterpret_cast<uint8_t*>(0x598C62);
+    auto call = reinterpret_cast<const uint8_t*>(0x598C6D);
+    auto load = reinterpret_cast<const uint8_t*>(0x59C376);
+    if (site[0] != 0xE9 || call[0] != 0xFF || call[1] != 0x93 || load[0] != 0x8B || load[1] != 0x8B) return false;
+    int32_t rel;
+    std::memcpy(&rel, site + 1, 4);
+    const uintptr_t vcmp_jump = uintptr_t(site + 5) + rel;
+    if (vcmp_jump < base || vcmp_jump >= vcmp_image_end()) return false;
+    uint32_t slot, culprit;
+    std::memcpy(&slot, call + 2, 4);
+    std::memcpy(&culprit, load + 2, 4);
+    auto stub = alloc_code(64);
+    if (!stub) return false;
+    uint8_t* p = stub;
+    auto put = [&](std::initializer_list<uint8_t> b) { for (uint8_t x : b) *p++ = x; };
+    auto put32 = [&](uint32_t v) { std::memcpy(p, &v, 4); p += 4; };
+    auto rel_to = [&](uintptr_t target) { put32(uint32_t(target - (uintptr_t(p) + 4))); };
+    put({0x66, 0x83, 0xBD}); put32(VEHICLE_SERVER_ID_OFFSET); put({0x00});   // cmp word [ebp+server id], 0
+    put({0x0F, 0x85}); rel_to(vcmp_jump);                                    // jne VC:MP's report
+    put({0x8B, 0xCD});                                                       // mov ecx, ebp
+    put({0x8B, 0x85}); put32(culprit);                                       // mov eax, [ebp+m_pSetOnFireEntity]
+    put({0x8B, 0x19});                                                       // mov ebx, [ecx]
+    put({0x50});                                                             // push eax
+    put({0xFF, 0x93}); put32(slot);                                          // call [ebx+BlowUpCar]
+    put({0xE9}); rel_to(0x598C7F);                                           // as the game's jmp after it
+    uint8_t jump[5] = {0xE9};
+    rel = int32_t(uintptr_t(stub) - uintptr_t(site + 5));
+    std::memcpy(jump + 1, &rel, 4);
+    write_code(uintptr_t(site), jump, sizeof jump);
+    return true;
+}
+
 // The first ambient run (2026-09-24) crashed twice more on a NULL near ped, in
 // two other loops over m_nearPeds (i < m_numNearPeds, no null check):
 // 0x4EC940 `mov ecx,[ebx+edi*4+m_nearPeds]` (crash at 0x4EC947) and 0x4F4120
@@ -1846,9 +1926,9 @@ struct CreatedPed {
     int32_t money = 0;             // SET_CHAR_MONEY (CPed::bMoneyHasBeenGivenByScript)
     bool drop_done = false;        // death seen: PED_DROP sent (leader) or not ours to send
     DWORD seated_at = 0;           // follower: last seat change (follow_seat)
-    uint16_t last_vehicle = 0;     // follower: server vehicle it was last seen in (0 = on foot)
+    uint16_t last_vehicle = 0;     // server vehicle it was last seen in (0 = on foot); the leader's, for a stream-out
     float last_xyz[3] = {};        // follower: where our copy was last seen alive
-    bool gone_logged = false;
+    bool gone_logged = false;      // follower: our copy is gone; leader: it went with a streamed-out car
     DWORD recreate_at = 0;         // follower: last attempt to make a lost copy again
     // Leader: its kill order (SET_CHAR_OBJ_KILL_CHAR_*, 0 = none) and the VC:MP
     // id of the player it goes after (-1 none); retargeted to the nearest player.
@@ -1912,6 +1992,12 @@ bool run_command(uint8_t* script, const uint8_t* code) {   // no C++ objects her
 constexpr int MAX_MARKERS = 10;
 float markers[MAX_MARKERS][4];   // x, y, z, radius
 LONG marker_count = 0;   // written by the message handler, read by coop_frame: the same thread
+// The marker budget and cutscene rules (RADAR_RESEARCH S6): the 32 slots are
+// shared with the arrows over our entity blips (blips_frame counts them), and
+// SP draws no 3D markers while a cutscene runs (CHud::Draw).
+LONG blip_arrows = 0;
+bool cutscene_on = false;   // START_CUTSCENE .. CLEAR_CUTSCENE
+int32_t script_radar = 1;   // the script's last DISPLAY_RADAR, restored after a cutscene
 
 void set_markers(const uint8_t* p, uint32_t size) {
     if (size < 1) return;
@@ -1940,7 +2026,8 @@ void set_markers(const uint8_t* p, uint32_t size) {
 // AMBIENT 1 puts the disk bytes back, AMBIENT 0
 // writes the ret again. Nothing is synced yet: each coop client grows its own
 // population around its own player.
-// Two hooks, installed at the first AMBIENT 1 and left in, make what GTA
+// Two hooks, installed at startup (2026-10-01; before, at the first AMBIENT 1)
+// and left in, make what GTA
 // creates safe for VC:MP. Pool slots are reused and never cleared, so a new
 // entity carries whatever the last one left at VC:MP's id fields:
 // - CPed::operator new (0x50DA60: mov ecx,[pool]; call CPool::New; ret):
@@ -3149,6 +3236,9 @@ struct PoliceSite { uintptr_t at; uint8_t disk[5]; const char* name; };
 const PoliceSite POLICE_SITES[] = {
     {0x4D2110, {0x8B, 0x15, 0xDC, 0x10, 0x69}, "CWanted::UpdateWantedLevel"},   // mov edx,[nMaximumWantedLevel] (the chaos cap; disk)
     {0x4D2260, {0x53, 0x56, 0x89, 0xCB, 0x57}, "CWanted::Update"},              // push ebx; push esi; mov ebx,ecx; push edi
+    // The police heli at 3+ stars (2026-10-01 census: chopper loaded, none made).
+    // Local to each game like the cop cars; VC:MP hooks nothing else in CHeli.
+    {0x5ACDA0, {0x53, 0x56, 0x57, 0x55, 0x81}, "CHeli::UpdateHelis"},           // push ebx; push esi; push edi; push ebp; sub esp,
 };
 
 void set_police_code(bool on) {
@@ -3199,6 +3289,31 @@ int vehicle_handles_guarded(int32_t* out, int max) {   // plain frame for __try
 // streamed in first (CStreaming::StreamVehiclesAndPeds), then CCarCtrl picks
 // the Vice Cheetah (every 120 s at most) and CHeli::UpdateHelis the heli. Every
 // 10 s at 3 stars or more: our level, which models are loaded, how many exist.
+// Measurement (2026-10-01: the police heli took no rocket kill and over 500
+// minigun rounds): calls into CHeli::TestBulletCollision 0x5AC6C0 (from the
+// weapon fire code) and CHeli::TestRocketCollision 0x5AC9A0 (from the
+// projectile update), counted at their entry. SP downs a heli on a rocket
+// within 8 u or 700 bullet damage (4 a hit). Logged with the police census.
+volatile LONG heli_bullet_tests = 0, heli_rocket_tests = 0;
+
+void install_heli_test_counters() {
+    struct Site { uintptr_t at; uint8_t prologue[7]; volatile LONG* counter; const char* name; };
+    static const Site SITES[] = {
+        {0x5AC6C0, {0x53, 0x56, 0x57, 0x55, 0x83, 0xEC, 0x30}, &heli_bullet_tests, "CHeli::TestBulletCollision"},   // push x4; sub esp,0x30
+        {0x5AC9A0, {0x53, 0x55, 0x30, 0xC9, 0x83, 0xEC, 0x08}, &heli_rocket_tests, "CHeli::TestRocketCollision"},   // push ebx; push ebp; xor cl,cl; sub esp,8
+    };
+    for (const Site& s : SITES) {
+        if (std::memcmp(reinterpret_cast<const void*>(s.at), s.prologue, 7) != 0) {
+            log((std::string("heli test counter: unexpected bytes at ") + s.name + ", not counted").c_str());
+            continue;
+        }
+        uint8_t head[7] = {0xF0, 0xFF, 0x05};   // lock inc dword [counter]
+        const uint32_t a = uint32_t(uintptr_t(s.counter));
+        std::memcpy(head + 3, &a, 4);
+        if (uint8_t* stub = make_entry_stub(head, sizeof head, s.at, s.prologue, 7)) write_entry_jump(s.at, stub, 7);
+    }
+}
+
 void police_census() {
     static DWORD next = 0;
     static int logged = 0;
@@ -3222,6 +3337,7 @@ void police_census() {
         scm_run(ScmCode(0x0248).i(MODELS[k]), nullptr, 0, &loaded);   // HAS_MODEL_LOADED
         line += std::string(" ") + NAMES[k] + (loaded ? " loaded " : " - ") + std::to_string(count[k]);
     }
+    line += "; heli tests: bullet " + std::to_string(heli_bullet_tests) + ", rocket " + std::to_string(heli_rocket_tests);
     log(line.c_str());
 }
 
@@ -3232,6 +3348,20 @@ void wanted_frame() {
     next = GetTickCount() + 250;
     set_police_code(police_on);
     if (player_char() == -1) return;
+    // Busted (2026-10-01): GTA arrests and restarts the player at a police station
+    // with no VC:MP respawn, at 100 HP in this game while the server keeps the
+    // last reported HP (16). Not playing with health left is an arrest (a death
+    // has 0); once playing again the server is told (BUSTED).
+    static bool arrested = false;
+    bool playing = true;
+    int32_t hp = 0;
+    if (scm_run(ScmCode(0x0256).i(0), nullptr, 0, &playing) && !playing) {   // IS_PLAYER_PLAYING
+        if (!arrested && scm_run(ScmCode(0x0225).i(0).out(0), &hp, 1) && hp > 0) arrested = true;   // GET_PLAYER_HEALTH
+    } else if (arrested) {
+        arrested = false;
+        send_message(coop_protocol::BUSTED, std::string());
+        log("police: busted and restarted; server told");
+    }
     static int32_t reported = -1;
     if (wanted_dirty) {   // player 0 is this game's own player
         // A new maximum alone keeps a higher level (SP: the cap applies from the
@@ -3305,9 +3435,12 @@ extern "C" void __cdecl coop_frame() {
     // A code buffer per marker, kept alive: the handler makes the marker's id
     // from the script's address plus m_nIp, so one shared buffer would fold
     // every marker into one, and a moving one would recreate them every frame.
+    blips_frame();
     static uint8_t code[MAX_MARKERS][22], script[0x88];
     LONG n = marker_count;
     if (n > MAX_MARKERS) n = MAX_MARKERS;
+    if (n > (32 - blip_arrows) / 3) n = (32 - blip_arrows) / 3;   // an arrow can take a cylinder's slot, a cylinder not an arrow's
+    if (cutscene_on) n = 0;
     int ran_ok = 0;
     for (LONG i = 0; i < n; ++i) {
         uint8_t* c = code[i];
@@ -3807,6 +3940,7 @@ void steer_to(int32_t h, const PedRead& r, const float* xyz, const float* vel, f
     }
 }
 
+void remake_in_car(CreatedPed& ped);
 void ped_tick(const uint8_t* p, uint32_t size) {   // PED_TICK: u8 is_leader
     if (size < 1) return;
     const bool leader = p[0] != 0;
@@ -3820,6 +3954,7 @@ void ped_tick(const uint8_t* p, uint32_t size) {   // PED_TICK: u8 is_leader
     if (read_arms) weapons_next = GetTickCount() + 1000;
     std::string out(1, '\0');
     int n = 0;
+    std::vector<uint32_t> remake;   // leader: keys of peds VC:MP deleted with their car
     for (CreatedPed& ped : created_peds) {
         if (find_ped(ped.key) != &ped) continue;   // stale entry of a reused variable
         const PedRead r = read_ped(ped.handle);
@@ -3828,6 +3963,24 @@ void ped_tick(const uint8_t* p, uint32_t size) {   // PED_TICK: u8 is_leader
             // IS_CHAR_DEAD says for a handle with no ped (2026-10-01, THE PARTY:
             // Mercedes, killed on the bike, vanished; the server kept her alive
             // and the mission waited for her). Once, with the dead flag.
+            // Not when it went with the server car it sat in, which VC:MP streamed
+            // out of this game (it deletes the occupants with it): far from the
+            // leader, alive to the story; made again in that car when the car is
+            // back (2026-10-01, GENERL3: Diaz, left behind in his car during the
+            // Sanchez chase, was reported dead and the mission failed).
+            if (leader && !ped.reported_dead && ped.last_vehicle &&
+                (ped.gone_logged || (vehicle_by_server_id_guarded(VEHICLE_HANDLE_BASE + ped.last_vehicle) < 0 &&
+                                     ped_command(0x056D, ped.handle) != 1))) {   // DOES_CHAR_EXIST
+                if (!ped.gone_logged) {
+                    ped.gone_logged = true;
+                    char text[128];
+                    std::snprintf(text, sizeof text, "ped sync: ped 0x%X (key %u) went with server vehicle %d, streamed out here; not reported dead",
+                                  unsigned(ped.handle), ped.key, int(ped.last_vehicle));
+                    log(text);
+                }
+                remake.push_back(ped.key);   // after the loop: making it adds to created_peds
+                continue;
+            }
             if (leader && !ped.reported_dead && n < 255 && ped_command(0x056D, ped.handle) != 1) {   // DOES_CHAR_EXIST
                 ped.reported_dead = true;
                 const uint8_t zeros[20] = {};   // position, heading, health 0
@@ -3856,6 +4009,7 @@ void ped_tick(const uint8_t* p, uint32_t size) {   // PED_TICK: u8 is_leader
             uint16_t vehicle = 0;
             uint8_t seat = 0;
             if (r.in_car) vehicle_seat_of(ped.handle, vehicle, seat);
+            ped.last_vehicle = vehicle;   // for a stream-out (above)
             append(out, &ped.key, 4);
             append(out, r.xyz, 12);
             append(out, &r.heading, 4);
@@ -3868,6 +4022,8 @@ void ped_tick(const uint8_t* p, uint32_t size) {   // PED_TICK: u8 is_leader
             ++n;
         }
     }
+    for (uint32_t key : remake)
+        if (CreatedPed* gone = find_ped(key)) remake_in_car(*gone);
     static int ticks = 0;
     if (ticks < 3) {   // the first ticks of a session, to see the sync start
         ++ticks;
@@ -3983,6 +4139,39 @@ void recreate_copy(CreatedPed& ped, const float* leader_xyz) {
     said[key] = outcome;
     char text[128];
     std::snprintf(text, sizeof text, "ped sync: copy of key %u made again (%s, %d setup commands)", key, outcome.c_str(), setup);
+    log(text);
+}
+
+// Leader: a script ped VC:MP deleted with the server car it sat in (ped_tick) is
+// made again by its creating EXEC once that car is back in this game, every 3 s
+// at most, then given its setup, as a follower's lost copy. ponytail: the
+// creation is replayed as recorded, so a ped made in that car (GENERL3's Diaz
+// and his men) is back in its seat; one made on foot and seated later comes
+// back where it was made.
+void remake_in_car(CreatedPed& ped) {
+    if (GetTickCount() - ped.recreate_at < 3000) return;
+    ped.recreate_at = GetTickCount();
+    if (vehicle_by_server_id_guarded(VEHICLE_HANDLE_BASE + ped.last_vehicle) < 0) return;   // still streamed out
+    const uint32_t key = ped.key;
+    const int vehicle = ped.last_vehicle;
+    auto c = ped_creation.find(key);
+    if (c == ped_creation.end()) {
+        static std::set<uint32_t> said;
+        if (said.insert(key).second) log(("ped sync: key " + std::to_string(key) + " not made again: no creation recorded").c_str());
+        return;
+    }
+    const std::vector<uint8_t> creation = c->second;
+    std::map<uint16_t, std::vector<uint8_t>> copies;   // copied first: the creation clears the key's setup
+    if (auto s = ped_setup.find(key); s != ped_setup.end()) copies = s->second;
+    const size_t before = created_peds.size();
+    exec(creation.data(), uint32_t(creation.size()));   // (ped is stale after this)
+    const bool made = created_peds.size() > before;
+    int setup = 0;
+    if (made)
+        for (const auto& [op, payload] : copies) exec(payload.data(), uint32_t(payload.size())), ++setup;
+    char text[128];
+    std::snprintf(text, sizeof text, "ped sync: key %u %s with server vehicle %d back (%d setup commands)", key,
+                  made ? "made again" : "NOT made again", vehicle, setup);
     log(text);
 }
 
@@ -4554,6 +4743,7 @@ void reset_cutscene() {
     remove_buildings_not_in_area(0);
     level_override = -1;
     splash_mode = false;
+    cutscene_on = false;
     log("cutscene reset (debug start)");
 }
 
@@ -4926,6 +5116,132 @@ int32_t vehicle_by_server_id_guarded(int32_t server_handle) {   // plain frame f
     return -1;
 }
 
+// ---- the server's blips (BLIPS; docs/RADAR_RESEARCH.md S3-S5) --------------
+// The server owns one blip table for the team; each coop client draws it with
+// its own game's CRadar through the game's own blip commands, so arrows over
+// entities, height triangles, scale, colours, dim, short range and the pause
+// map all work as in SP. An entity blip goes on this game's copy of the entity:
+// a server car through its +0x1D2 stamp (or its stand-in), a script ped through
+// its shadow key. Without one here it falls back to a coord blip at the
+// position the server knows, recreated when that moved 5 u. Coord kinds are
+// radar icons only: their ground cylinders come from MARKERS.
+struct BlipRec {
+    uint32_t id;
+    uint8_t kind, bits, display, colour, scale, sprite;   // kind: 0 coord, 1 contact, 2 car, 3 char, 4 coord at x,y,z
+    uint32_t target;
+    float x, y, z;
+};
+struct LocalBlip {
+    BlipRec r;
+    int32_t handle, entity;   // entity -1: a coord blip
+};
+std::vector<BlipRec> blips_wanted;
+std::map<uint32_t, LocalBlip> local_blips;
+bool blips_dirty = false;
+
+void set_blips(const uint8_t* p, uint32_t size) {
+    if (size < 1 || size != 1 + uint32_t(p[0]) * coop_protocol::BLIP_RECORD) {
+        static bool said = false;
+        if (!said) said = true, log(("blips: BLIPS of " + std::to_string(size) + " bytes does not match its count; ignored").c_str());
+        return;
+    }
+    blips_wanted.clear();
+    for (uint32_t i = 0; i < p[0]; ++i) {
+        const uint8_t* q = p + 1 + i * coop_protocol::BLIP_RECORD;
+        BlipRec r;
+        std::memcpy(&r.id, q, 4);
+        r.kind = q[4], r.bits = q[5], r.display = q[6], r.colour = q[7], r.scale = q[8], r.sprite = q[9];
+        std::memcpy(&r.target, q + 12, 4);
+        std::memcpy(&r.x, q + 16, 4), std::memcpy(&r.y, q + 20, 4), std::memcpy(&r.z, q + 24, 4);
+        blips_wanted.push_back(r);
+    }
+    blips_dirty = true;
+}
+
+int32_t blip_entity(const BlipRec& r) {   // this game's handle of the blip's entity, or -1
+    if (r.kind == 2) {
+        const int32_t v = vehicle_by_server_id_guarded(int32_t(r.target));
+        return v >= 0 ? v : standin_of(int32_t(r.target));
+    }
+    if (r.kind != 3) return -1;
+    const CreatedPed* ped = find_ped(r.target);
+    bool exists = false;
+    return ped && scm_run(ScmCode(0x056D).i(ped->handle), nullptr, 0, &exists) && exists ? ped->handle : -1;   // DOES_CHAR_EXIST
+}
+
+// VC:MP drops CRadar::GetRadarTraceColour from the blip drawing (NOPs over the
+// call at 0x4C56B2, a jump at 0x4C5202) and draws m_nColor as RGBA, the way its
+// own blips store it, so SP's colour index 5 came out black (2026-10-01). The
+// blip gets SP's RGBA for its index instead, bright or dim [SP GetRadarTraceColour].
+uint32_t blip_rgba(uint8_t colour, bool dim) {
+    static const uint32_t BRIGHT[] = {0x712B49FF, 0x5FA06AFF, 0x80A7F3FF, 0xE1E1E1FF, 0xFFFF00FF, 0xFF00FFFF, 0x00FFFFFF};
+    static const uint32_t DIM[] = {0x7F0000FF, 0x007F00FF, 0x00007FFF, 0x7F7F7FFF, 0x7F7F00FF, 0x7F007FFF, 0x007F7FFF};
+    return (dim ? DIM : BRIGHT)[colour < 7 ? colour : 4];
+}
+
+void blip_style(int32_t h, const BlipRec& r, bool on_entity) {
+    scm_run(ScmCode(0x0165).i(h).i(int32_t(blip_rgba(r.colour, r.bits & 2))));   // CHANGE_BLIP_COLOUR
+    scm_run(ScmCode(0x0168).i(h).i(r.scale));                                     // CHANGE_BLIP_SCALE
+    scm_run(ScmCode(0x018B).i(h).i(on_entity ? r.display : r.display & 2));       // CHANGE_BLIP_DISPLAY
+}
+
+int32_t blip_create(const BlipRec& r, int32_t entity) {
+    uint16_t op = 0x018A;   // ADD_BLIP_FOR_COORD: the plain coord blip and every fallback
+    if (entity >= 0) op = r.kind == 2 ? 0x0186 : 0x0187;   // ADD_BLIP_FOR_CAR / CHAR
+    else if (r.kind <= 1 && (r.bits & 1)) op = r.kind ? 0x0570 : 0x04CE;   // ADD_SHORT_RANGE_SPRITE_BLIP_FOR_CONTACT_POINT / _COORD
+    else if (r.kind <= 1 && r.sprite) op = r.kind ? 0x02A7 : 0x02A8;       // ADD_SPRITE_BLIP_FOR_CONTACT_POINT / _COORD
+    else if (r.kind == 1) op = 0x0189;                                     // ADD_BLIP_FOR_CONTACT_POINT
+    ScmCode c(op);
+    if (entity >= 0) c.i(entity);
+    else c.f(r.x).f(r.y).f(r.z);
+    if (op == 0x0570 || op == 0x04CE || op == 0x02A7 || op == 0x02A8) c.i(r.sprite);
+    int32_t h = 0;
+    if (!scm_run(c.out(0), &h, 1)) return 0;
+    blip_style(h, r, entity >= 0);
+    return h;
+}
+
+void blips_frame() {
+    static DWORD next = 0;
+    if (!blips_dirty && GetTickCount() < next) return;
+    next = GetTickCount() + 250, blips_dirty = false;
+    std::set<uint32_t> seen;
+    LONG arrows = 0;
+    int on_entities = 0;
+    for (const BlipRec& r : blips_wanted) {
+        seen.insert(r.id);
+        const int32_t e = blip_entity(r);
+        auto it = local_blips.find(r.id);
+        bool make = it == local_blips.end();
+        if (!make) {
+            const BlipRec& o = it->second.r;
+            const float moved = std::hypot(r.x - o.x, r.y - o.y) + std::fabs(r.z - o.z);
+            make = it->second.entity != e || o.kind != r.kind || o.sprite != r.sprite || o.target != r.target ||
+                   ((o.bits ^ r.bits) & 1) || (e < 0 && moved > (r.kind <= 1 ? 0.1f : 5.0f));
+            if (make) {
+                scm_run(ScmCode(0x0164).i(it->second.handle));   // REMOVE_BLIP (a stale handle is ignored)
+            } else if (o.colour != r.colour || o.scale != r.scale || o.display != r.display || ((o.bits ^ r.bits) & 2)) {
+                blip_style(it->second.handle, r, e >= 0);
+                it->second.r = r;
+            }
+        }
+        if (make) local_blips[r.id] = {r, blip_create(r, e), e};
+        if (e >= 0) ++on_entities, arrows += r.display & 1;
+    }
+    for (auto it = local_blips.begin(); it != local_blips.end();)
+        if (seen.count(it->first)) ++it;
+        else scm_run(ScmCode(0x0164).i(it->second.handle)), it = local_blips.erase(it);
+    blip_arrows = arrows;
+    static size_t logged_n = SIZE_MAX;
+    static int logged_e = -1, lines = 0;
+    if ((local_blips.size() != logged_n || on_entities != logged_e) && lines < 200) {
+        ++lines, logged_n = local_blips.size(), logged_e = on_entities;
+        char text[96];
+        std::snprintf(text, sizeof text, "blips: %zu drawn, %d on entities here, %ld arrows", logged_n, on_entities, long(arrows));
+        log(text);
+    }
+}
+
 bool run_command_warp_unhooked(uint8_t* script, const uint8_t* code, bool unhook);
 void exec(const uint8_t* p, uint32_t size);
 
@@ -5251,8 +5567,10 @@ void exec(const uint8_t* p, uint32_t size) {
     // CCutsceneMgr, which never runs here): DISPLAY_RADAR off with the scene,
     // on again when it is cleared. CHud::m_HideRadar is written by the game's
     // own command handler, so no address of ours can go stale.
+    if (ran && opcode == 0x0581) script_radar = first_value;                       // DISPLAY_RADAR
     if (ran && (opcode == 0x02E7 || opcode == 0x02EA)) {
-        uint8_t code[8] = {0x81, 0x05, 0x04, uint8_t(opcode == 0x02EA)};   // DISPLAY_RADAR 0/1
+        cutscene_on = opcode == 0x02E7;
+        uint8_t code[8] = {0x81, 0x05, 0x04, uint8_t(opcode == 0x02EA && script_radar != 0)};   // DISPLAY_RADAR 0 / the script's
         uint8_t radar_script[0x88] = {};
         run_command(radar_script, code);
     }
@@ -5436,6 +5754,12 @@ int __cdecl script_data_hook(void* a, void* b, const uint8_t* body, uint32_t siz
                                                     : "unexpected bytes at VC:MP's blip lookups: script peds and cars get no blips");
                     log(patch_threat_scan_null() ? "threat scan null guard installed"
                                                  : "unexpected bytes in CPed::ScanForThreats: a NULL near ped still crashes");
+                    log(patch_player_record_null() ? "player record null guard installed (vcmp+0xE5340)"
+                                                   : "unexpected bytes at vcmp+0xE5338: a ped with a stale player id still crashes");
+                    install_ambient_hooks();   // the police make peds too (the heli's SWAT), ambient or not
+                    install_heli_test_counters();
+                    log(patch_local_car_blowup() ? "local car blow-up: cars the server does not know explode again"
+                                                 : "unexpected bytes at the burning car's BlowUpCar call: local cars burn for ever");
                     for (const NearGuard& g : NEAR_GUARDS)
                         log((std::string("near ped null guard ") + g.name + (patch_near_guard(g) ? " installed" : ": unexpected bytes, not installed")).c_str());
                     fix_path_block_disps();
@@ -5463,6 +5787,8 @@ int __cdecl script_data_hook(void* a, void* b, const uint8_t* body, uint32_t siz
                 ped_damage(data + 5, len - 5);
             } else if (type == coop_protocol::MARKERS && is_gta_10()) {
                 set_markers(data + 5, len - 5);
+            } else if (type == coop_protocol::BLIPS && is_gta_10()) {
+                set_blips(data + 5, len - 5);
             } else if (type == coop_protocol::CLIENT_PROBE) {
                 client_probe(data + 5, len - 5);
             } else if (type == coop_protocol::AMBIENT && len >= 6 && is_gta_10()) {

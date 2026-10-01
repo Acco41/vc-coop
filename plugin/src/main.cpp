@@ -430,6 +430,8 @@ void on_client_script_data(int32_t id, const uint8_t* data, size_t size) {
         on_ambient_car(id, data + 5, size - 5);
     } else if (data[4] == coop_protocol::WANTED_REPORT && world && size >= 6) {
         world->on_wanted_report(id, data[5]);
+    } else if (data[4] == coop_protocol::BUSTED && world) {
+        world->on_player_busted(id);
     } else if (data[4] == coop_protocol::GARAGE_EVENT && world) {
         world->on_garage_event(id, data + 5, size - 5);
     } else if (data[4] == coop_protocol::STANDIN_STATE && world) {
@@ -458,8 +460,11 @@ void on_client_script_data(int32_t id, const uint8_t* data, size_t size) {
 void on_spawn(int32_t id) {
     float x, y, z;
     vc->GetPlayerPosition(id, &x, &y, &z);
-    // Measurement (2026-10-01: the players could not hurt each other): VC:MP
-    // blocks hits within one team unless friendly fire is on.
+    // VC:MP's client blocks hits within one team even with friendly fire on
+    // (2026-10-01 run: same class = same team = no damage, different classes
+    // hurt). Each class in server.conf has its own team, so two players on one
+    // class shared it. One team per player makes PvP work for every pick.
+    vc->SetPlayerTeam(id, id);
     coop::log("[coop] spawn %d at (%.2f, %.2f, %.2f), team %d, friendly fire %d", id, x, y, z, vc->GetPlayerTeam(id),
               vc->GetServerOption(vcmpServerOptionFriendlyFire));
     if (world) world->on_player_spawn(id);

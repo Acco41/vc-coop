@@ -133,6 +133,7 @@ public:
     void set_team_wanted(int32_t level, const char* why);
     int32_t team_wanted() const { return team_wanted_; }
     void on_wanted_report(int32_t player, int32_t level);        // WANTED_REPORT: the level a client's own game reached
+    void on_player_busted(int32_t player);                       // BUSTED: a client's own game arrested its player
     void set_police(bool on);                                    // /police on|off
     bool police() const { return police_; }
     // /garages: the garages within 150 u (handle, type, state, distance);
@@ -186,6 +187,8 @@ private:
         bool short_range = false; // ADD_SHORT_RANGE_SPRITE_BLIP_*: shown only near a player
         int32_t display = 3;      // CHANGE_BLIP_DISPLAY: bit 0 marker, bit 1 radar icon (SP eBlipDisplay)
         int32_t target = 0; // script handle for entity blips
+        uint32_t key = 0;   // char blips: the ped's shadow key (the variable ADD_BLIP_FOR_CHAR read)
+        bool dim = false;   // DIM_BLIP 1 [SP m_bDim = arg != 1, and that flag means bright]
         float x = 0, y = 0, z = 0;
         int32_t colour = 5, scale = 3, sprite = 0;
         int32_t index = -1;      // server blip index
@@ -253,6 +256,9 @@ private:
     std::string last_mission_;               // REGISTER_MISSION_PASSED's last key: the save name, as in SP
     std::map<std::string, std::string> journal_;   // EXEC body without its last arg -> the last body sent (JRNL)
     void show_blip(Blip& b);
+    void refresh_blip(Blip& b);                     // the VC:MP stand-in blip, for players without the coop client
+    bool blip_hidden(const Blip& b) const { return b.contact && vm_.mission_running; }   // [SP DrawCoordBlip]
+    void send_blips(int32_t to = -1);               // BLIPS: the table to the coop clients (RADAR_RESEARCH S3)
     bool blip_near_player(const Blip& b);
     void send_markers();   // MARKERS: the ground cylinders the coop clients draw themselves
     bool needs_checkpoint();   // someone has no coop client: they need the VC:MP stand-in
@@ -289,6 +295,9 @@ private:
     std::map<int32_t, int32_t> ped_cars_;            // script ped handle -> server vehicle it sits in (leader's PED_STATE)
     std::set<int32_t> ped_drops_;   // ped handles whose death drop was made (PED_DROP once per death)
     std::map<int32_t, Blip> blips_;
+    std::string blips_sent_;                         // the last BLIPS payload
+    uint32_t blips_sent_at_ = 0;
+    std::map<int32_t, std::array<float, 3>> ped_pos_;   // script ped handle -> position (leader's PED_STATE)
     std::map<int32_t, CarGen> cargens_;
     std::map<std::string, Sphere> spheres_;          // LOCATE draw flag
     std::map<int32_t, ScriptSphere> script_spheres_;   // ADD_SPHERE handle -> marker

@@ -9,7 +9,7 @@
 namespace coop_protocol {
 
 inline constexpr char MAGIC[4] = {'V', 'C', 'C', '1'};
-inline constexpr uint32_t VERSION = 4;
+inline constexpr uint32_t VERSION = 6;
 
 // A whole message: MAGIC + type + payload.
 inline std::string frame(uint8_t type, const std::string& payload) {
@@ -193,6 +193,19 @@ enum Type : uint8_t {
     //   1-star decay); sent while the police are on and it differs from the team's.
     WANTED_LEVEL = 60,   // server -> client
     WANTED_REPORT = 61,  // client -> server
+    // BUSTED: no payload. The client's own game arrested its player and has
+    //   restarted him (GTA's police station, no VC:MP respawn).
+    BUSTED = 62,         // client -> server
+    // BLIPS: the server's blip table, drawn by each coop client with its own
+    //   game's CRadar (RADAR_RESEARCH S3-S5). u8 count, then count x BLIP_RECORD:
+    //   u32 id (the script's handle), u8 kind (0 coord, 1 contact point, 2 car,
+    //   3 char, 4 a coord blip at x,y,z: object, pickup, the player), u8 bits
+    //   (1 short range, 2 dim), u8 display (bit 0 marker, bit 1 radar icon),
+    //   u8 colour, u8 scale, u8 sprite, u16 0, u32 target (car: 0x10000 + server
+    //   vehicle id; char: the ped's shadow key), f32 x, y, z (fixed for coord
+    //   kinds, the last known position for entities), u32 0. A blip left out is
+    //   removed. Sent on a change (at most 4 Hz), every 2 s, and to a joiner.
+    BLIPS = 63,          // server -> client
 };
 
 // CLIENT_PROBE kinds.
@@ -206,6 +219,7 @@ enum Type : uint8_t {
 enum ProbeKind : uint8_t { PROBE_BLIP = 1, PROBE_DAMAGE = 2 };
 
 constexpr uint32_t PED_STATE_RECORD = 29;   // bytes per PED_STATE ped
+constexpr uint32_t BLIP_RECORD = 32;        // bytes per BLIPS blip
 
 // ARG_NEAREST_PLAYER: i32 leader id, as ARG_PLAYER; the client takes the ped of
 // the player nearest argument 0 (a kill order's target).

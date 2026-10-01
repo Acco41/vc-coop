@@ -91,14 +91,9 @@ bool World::audio_command(const scm::Instruction& ins, int32_t slot_1based, cons
 bool World::client_side(scm::Thread& t, const scm::Instruction& ins) {
     if (ins.opcode == 0x01FA) return frenzy_on_ && coop_clients && coop_clients->count(frenzy_player_);   // READ_KILL_FRENZY_STATUS
     if (CLIENT_COMMANDS.count(ins.opcode)) return true;
-    const auto key = [&](const scm::Arg& a) {
-        return a.type == scm::GLOBAL_VAR ? uint32_t(a.i) : 0x80000000u | t.id << 5 | uint32_t(a.i);
-    };
-    if (BLIP_COMMANDS.count(ins.opcode)) {   // a blip a client made (ADD_BLIP_FOR_CHAR)
-        const scm::Arg& a = ins.args[0];
-        auto s = a.type == scm::GLOBAL_VAR || a.type == scm::LOCAL_VAR ? shadow_.find(key(a)) : shadow_.end();
-        return s != shadow_.end() && s->second == vm_.get_int(t, a);
-    }
+    // Every blip is the server's (RADAR_RESEARCH S5): char blips too, by the ped's
+    // key; each coop client draws the table itself (BLIPS).
+    if (ins.opcode == 0x0187 || ins.opcode == 0x0162) return false;   // ADD_BLIP_FOR_CHAR(_OLD)
     // vc.json types DOES_CHAR_EXIST's parameter as a plain int, so it carries no
     // char_mask; it is a ped command like the rest.
     const uint32_t mask = ins.opcode == 0x056D ? 1u : ins.info->char_mask;
@@ -402,6 +397,9 @@ void World::on_ped_state(int32_t player, const uint8_t* p, size_t size) {
             ped_death_logged_ = true;
         }
         alive = !dead;
+        float xyz[3];
+        std::memcpy(xyz, rec + 4, 12);
+        ped_pos_[s->second] = {xyz[0], xyz[1], xyz[2]};   // where its blip goes on a client without the ped
         uint16_t car;
         std::memcpy(&car, rec + 25, 2);
         if (!dead && (rec[24] & 2) && car) ped_cars_[s->second] = car;
