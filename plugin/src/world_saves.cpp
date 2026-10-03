@@ -281,8 +281,10 @@ bool World::load_state(const std::string& wrld, const std::string& jrnl, uint32_
             return id;
         },
         [&](int32_t id) { vc_->DeleteVehicle(id); });
-    for (const Saved& s : cars)
+    for (const Saved& s : cars) {
+        handed_out_.insert(s.handle);
         if (int32_t v = vehicle(s.handle); v >= 0) script_cars_.insert(v);
+    }
     recreate(
         objects, OBJECT_BASE, object_alias_, "object",
         [&](const Saved& s) {
@@ -292,6 +294,7 @@ bool World::load_state(const std::string& wrld, const std::string& jrnl, uint32_
             return id;
         },
         [&](int32_t id) { vc_->DeleteObject(id); });
+    for (const Saved& s : objects) handed_out_.insert(s.handle);   // new_handle never gives them out again
     // Car generators: the SWITCH_CAR_GENERATOR vehicle again where it was switched on.
     cargens_ = cargens;
     for (auto& [h, g] : cargens_)

@@ -432,6 +432,8 @@ void on_client_script_data(int32_t id, const uint8_t* data, size_t size) {
         world->on_wanted_report(id, data[5]);
     } else if (data[4] == coop_protocol::BUSTED && world) {
         world->on_player_busted(id);
+    } else if (data[4] == coop_protocol::CUTSCENE_SKIP && world) {
+        world->on_cutscene_skip(id);
     } else if (data[4] == coop_protocol::GARAGE_EVENT && world) {
         world->on_garage_event(id, data + 5, size - 5);
     } else if (data[4] == coop_protocol::STANDIN_STATE && world) {

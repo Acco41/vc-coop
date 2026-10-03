@@ -136,7 +136,9 @@ enum Type : uint8_t {
     // vehicle the client does not have makes a local stand-in car there; the
     // leader's client reports it, the server hides its own vehicle (hidden
     // world), follows the reported position and wrecks it when the stand-in dies.
-    // STANDIN_STATE: u8 count, per car u16 server id, f32 x, y, z, u8 flags (1 = wrecked or gone, 2 = the real car streamed in and took over).
+    // STANDIN_STATE: u8 count, per car u16 server id, f32 x, y, z, u8 flags (1 = wrecked or gone, 2 = the real car streamed in and took over,
+    //   4 = not a stand-in: a real story car this client's AI drives; the server follows it while
+    //   no VC:MP client syncs the car. Only the headless test bot sends 4 so far.)
     // STANDIN_DROP: u16 server id: the story deleted that car; delete the stand-in.
     STANDIN_STATE = 42,        // client -> server
     STANDIN_DROP = 43,         // server -> client
@@ -206,6 +208,10 @@ enum Type : uint8_t {
     //   kinds, the last known position for entities), u32 0. A blip left out is
     //   removed. Sent on a change (at most 4 Hz), every 2 s, and to a joiner.
     BLIPS = 63,          // server -> client
+    // CUTSCENE_SKIP: no payload. The leader's game skipped the running cutscene
+    //   (the headless test bot's fast mode). The server's cutscene ends as in SP:
+    //   GET_CUTSCENE_TIME at its end, HAS_CUTSCENE_FINISHED, WAS_CUTSCENE_SKIPPED.
+    CUTSCENE_SKIP = 64,  // client -> server
 };
 
 // CLIENT_PROBE kinds.

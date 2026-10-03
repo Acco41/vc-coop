@@ -19,6 +19,15 @@ void World::on_standin_state(int32_t player, const uint8_t* p, size_t n) {
         float xyz[3];
         std::memcpy(xyz, e + 2, 12);
         if (!vc_->CheckEntityExists(vcmpEntityPoolVehicle, v)) continue;
+        if (e[14] & 4) {   // a real story car the leader's AI drives: followed while nobody syncs it
+            // (GENERL3 run 62: the follower let the first Haitian car go, it passed its waypoint
+            // unseen and the second wave never came)
+            const int32_t src = vc_->GetVehicleSyncSource(v);
+            if (script_cars_.count(v) && (src < 0 || !vc_->IsPlayerConnected(src)) && std::isfinite(xyz[0]) &&
+                std::isfinite(xyz[1]) && std::isfinite(xyz[2]))
+                vc_->SetVehiclePosition(v, xyz[0], xyz[1], xyz[2], 0);
+            continue;
+        }
         if (e[14] & 2) {   // the real car streamed in there and took over
             if (standins_.erase(v)) vc_->SetVehicleWorld(v, WORLD_ID);
             log("[coop] vehicle %d: player %d's stand-in handed over to it", v, player);
@@ -53,6 +62,10 @@ void World::drop_standin(int32_t v) {
 }
 
 void World::on_vehicle_respawn(int32_t v) {
+    // Measurement (2026-10-02, GENERL3: Diaz's car respawned in both games and his men
+    // in it were lost): any respawn of a story car that did not explode.
+    if (!exploded_cars_.count(v) && script_cars_.count(v))
+        log("[coop] script car %d (handle 0x%X) respawned by VC:MP; the games lose its occupants", v, vehicle_handle(v));
     if (!exploded_cars_.erase(v) || !script_cars_.erase(v)) return;
     wrecked_cars_.insert(v);
     mission_cars_.erase(v), unneeded_cars_.erase(v);
@@ -331,10 +344,15 @@ std::optional<bool> World::call_entities(scm::Thread& t, const scm::Instruction&
         out_f(1, x), out_f(2, y), out_f(3, z);
         return false;
     }
-    case 0x00AB:                                                  // SET_CAR_COORDINATES
+    case 0x00AB: {                                                // SET_CAR_COORDINATES
+        // z <= -100: on the ground, as CREATE_CAR (GENERL3's Cuban car every 15 s: it
+        // went 100 units under the map and VC:MP respawned it at its spawn point).
+        float z = F(3);
+        if (z <= -100.0f && !ground_z(t, ins, F(1), F(2), z)) return false;
         if (int32_t v = vehicle(I(0)); v >= 0)   // + wheel height, like CREATE_CAR [SP]
-            vc_->SetVehiclePosition(v, F(1), F(2), F(3) + vehicle_base_[vc_->GetVehicleModel(v)], 0);
+            vc_->SetVehiclePosition(v, F(1), F(2), z + vehicle_base_[vc_->GetVehicleModel(v)], 0);
         return false;
+    }
     case 0x0174: {                                                // GET_CAR_HEADING
         float rx = 0, ry = 0, rz = 0;
         if (int32_t v = vehicle(I(0)); v >= 0) vc_->GetVehicleRotationEuler(v, &rx, &ry, &rz);

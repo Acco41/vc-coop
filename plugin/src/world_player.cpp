@@ -36,6 +36,11 @@ std::optional<bool> World::call_player(scm::Thread& t, const scm::Instruction& i
         if (z <= -100.0f && !ground_z(t, ins, x, y, z)) return false;   // -100 = on the ground (the thread waits)
         int n = 0;
         for (int32_t p : players()) {
+            // Another player already near stays where he is: on the 1.5 u ring he stood on the
+            // spots the scene sends the story's peds to (2026-10-04 real test, GENERL3: Diaz and
+            // his men could not reach theirs at the deal until the 20 s failsafe).
+            float px, py, pz;
+            if (p != L && pos_of(p, px, py, pz) && std::hypot(px - x, py - y) < 30.0f) continue;
             float ox = n ? 1.5f * std::cos(n * 1.2f) : 0, oy = n ? 1.5f * std::sin(n * 1.2f) : 0;
             if (in_car(p) && p == L) {
                 int32_t v = vc_->GetPlayerVehicleId(p);

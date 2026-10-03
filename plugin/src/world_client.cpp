@@ -135,6 +135,10 @@ bool World::remote(scm::Thread& t, const scm::Instruction& ins, bool& result) {
             pending_.erase(it);
             return false;
         }
+        // Measurement (docs/SERVER_AUTHORITY_RESEARCH.md): how long the story waits
+        // for a client's answer, logged each minute by server_census.
+        if (const uint32_t waited = vm_.now - p.sent; ++exec_waits_, exec_wait_sum_ += waited, waited > exec_wait_max_)
+            exec_wait_max_ = waited, exec_wait_op_ = ins.opcode;
         const int ped_arg = creates_ped_arg(ins);
         if (ins.opcode == 0x01FA && !p.outputs.empty()) {   // READ_KILL_FRENZY_STATUS from the starter's game
             int32_t& st = p.outputs[0];
@@ -216,7 +220,7 @@ bool World::remote(scm::Thread& t, const scm::Instruction& ins, bool& result) {
                 v = leader();   // a ped's target (argument 1+) is the leader's ped on every client
             } else if (car >= 0 && vc_->GetVehiclePosition(car, &cx, &cy, &cz) == vcmpErrorNone) {
                 body += char(coop_protocol::ARG_VEHICLE);
-                put(body, v);
+                put(body, VEHICLE_BASE + car);   // the server id, as the clients' +0x1D2 stamp; not the script's handle (an alias after a reused id)
                 put(body, vc_->GetVehicleModel(car));
                 put(body, cx), put(body, cy), put(body, cz);
                 continue;

@@ -134,6 +134,9 @@ public:
     int32_t team_wanted() const { return team_wanted_; }
     void on_wanted_report(int32_t player, int32_t level);        // WANTED_REPORT: the level a client's own game reached
     void on_player_busted(int32_t player);                       // BUSTED: a client's own game arrested its player
+    void on_cutscene_skip(int32_t player) {                      // CUTSCENE_SKIP: the leader skipped the cutscene
+        if (cutscene_start_ && player == leader()) cutscene_skipped_ = true, log("[coop] cutscene skipped by player %d", player);
+    }
     void set_police(bool on);                                    // /police on|off
     bool police() const { return police_; }
     // /garages: the garages within 150 u (handle, type, state, distance);
@@ -250,7 +253,8 @@ private:
     // After a load that could not get an entity its old server id back (M6
     // S2): old handle -> the new server id. Empty in every other case.
     std::map<int32_t, int32_t> vehicle_alias_, object_alias_;
-    int32_t new_handle(std::map<int32_t, int32_t>& alias, int32_t base, int32_t id);   // CREATE_*: skips aliased keys
+    int32_t new_handle(std::map<int32_t, int32_t>& alias, int32_t base, int32_t id);   // CREATE_*: never a handle given out before
+    std::set<int32_t> handed_out_;                  // every car/object handle a script got (new_handle)
     std::optional<int32_t> save_request_;
     int32_t saver_ = -1;                     // the last player who took a save disk
     std::string last_mission_;               // REGISTER_MISSION_PASSED's last key: the save name, as in SP
@@ -298,6 +302,13 @@ private:
     std::string blips_sent_;                         // the last BLIPS payload
     uint32_t blips_sent_at_ = 0;
     std::map<int32_t, std::array<float, 3>> ped_pos_;   // script ped handle -> position (leader's PED_STATE)
+    // Measurement (server_census, once a minute): client answers the story waited
+    // for, and VC:MP reporter changes of script cars (GetVehicleSyncSource).
+    uint32_t exec_waits_ = 0, exec_wait_sum_ = 0, exec_wait_max_ = 0, census_at_ = 0;
+    uint16_t exec_wait_op_ = 0;
+    std::map<int32_t, int32_t> car_reporter_;
+    int reporter_changes_ = 0;
+    void server_census();
     std::map<int32_t, CarGen> cargens_;
     std::map<std::string, Sphere> spheres_;          // LOCATE draw flag
     std::map<int32_t, ScriptSphere> script_spheres_;   // ADD_SPHERE handle -> marker
@@ -354,6 +365,7 @@ private:
     void prompt_learn();
     float cam_x_ = 0, cam_y_ = 0, cam_z_ = 0;
     uint32_t cutscene_start_ = 0, cutscene_said_ = 0;   // 0 = no cutscene
+    bool cutscene_skipped_ = false;                      // CUTSCENE_SKIP for the running one (WAS_CUTSCENE_SKIPPED)
     uint32_t fade_rgb_ = 0, fade_end_ = 0;           // SET_FADING_COLOUR, DO_FADE end (vm time)
     void fade(uint32_t ms, uint16_t direction);
     void send_fade(int32_t player, uint32_t ms, uint16_t direction);

@@ -347,6 +347,10 @@ std::optional<bool> World::call_hud(scm::Thread& t, const scm::Instruction& ins,
         return false;
     case 0x015A: case 0x02EB: case 0x0373: case 0x03C8:           // RESTORE_CAMERA(_JUMPCUT), behind/in front
         for (int32_t p : players()) vc_->RestoreCamera(p);
+        // The clients' own cameras too: POINT_CAMERA_AT_CHAR goes to them (a ped argument),
+        // and without this the game's camera stayed on that ped, showing once he streamed in
+        // (2026-10-04 real test, GENERL3: Diaz's camera on the way back with the briefcase).
+        if (ins.opcode == 0x015A || ins.opcode == 0x02EB) exec_all(ins.opcode, {});
         return false;
 
     // On-screen counters watch a script variable in the game's own ScriptSpace:

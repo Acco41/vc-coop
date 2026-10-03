@@ -281,6 +281,8 @@ int32_t World::model(int32_t m) const {
 int32_t World::vehicle(int32_t h) const {
     auto a = vehicle_alias_.find(h);
     int32_t id = a != vehicle_alias_.end() ? a->second : h - VEHICLE_BASE;
+    if (a == vehicle_alias_.end() && std::any_of(vehicle_alias_.begin(), vehicle_alias_.end(), [&](const auto& e) { return e.second == id; }))
+        return -1;   // a stale handle: its id belongs to a newer car's handle (new_handle)
     return h > VEHICLE_BASE && h < OBJECT_BASE && !wrecked_cars_.count(id) && vc_->CheckEntityExists(vcmpEntityPoolVehicle, id)
                ? id
                : -1;
@@ -295,6 +297,8 @@ int32_t World::vehicle_handle(int32_t id) const {
 int32_t World::object(int32_t h) const {
     if (h < OBJECT_BASE || h >= PICKUP_BASE) return -1;   // object id 0 exists (measured): its handle is OBJECT_BASE
     auto a = object_alias_.find(h);
+    if (a == object_alias_.end() && std::any_of(object_alias_.begin(), object_alias_.end(), [&](const auto& e) { return e.second == h - OBJECT_BASE; }))
+        return -1;   // a stale handle (new_handle)
     return a != object_alias_.end() ? a->second : h - OBJECT_BASE;
 }
 
@@ -304,9 +308,15 @@ int32_t World::object(int32_t h) const {
 int32_t World::new_handle(std::map<int32_t, int32_t>& alias, int32_t base, int32_t id) {
     // A handle aliased to this id (the old one of a deleted entity) no longer names it.
     std::erase_if(alias, [&](const auto& e) { return e.second == id; });
-    if (!alias.count(base + id)) return base + id;
+    // A reused id gets a fresh handle: a script may still hold the plain one of the
+    // entity that had the id before, and SP's handles carry a generation, so a
+    // stale handle never names a new entity (2026-10-01, GENERL3: DELETE_CAR on the
+    // exploded Diaz car's variable deleted the new Cholo car on its id, with its
+    // driver, and the mission waited for him for ever).
+    if (!alias.count(base + id) && handed_out_.insert(base + id).second) return base + id;
     int32_t h = base + 0x4000;
-    while (alias.count(h)) ++h;
+    while (alias.count(h) || handed_out_.count(h)) ++h;
+    handed_out_.insert(h);
     alias[h] = id;
     return h;
 }
@@ -424,6 +434,7 @@ void World::frame(uint32_t now_ms) {
     send_blips();
     // VC:MP's stand-in blips follow their entity (refresh_blip).
     if (now_ms - blips_refreshed_ >= 1000) {
+        server_census();
         blips_refreshed_ = now_ms;
         // A request whose thread ended (a mission killed) is never answered for it.
         std::erase_if(pending_, [&](const auto& e) {
@@ -488,6 +499,7 @@ void World::mission_cleanup() {
     // give control back to everyone here instead of needing /unstuck.
     exec_all(0x01B4, {0, 1});   // SET_PLAYER_CONTROL 0 1
     exec_all(0x02A3, {0});      // SWITCH_WIDESCREEN 0
+    exec_all(0x015A, {});       // RESTORE_CAMERA: a POINT_CAMERA_AT_CHAR the script never undid
     // CMissionCleanup::Process also turns the video/lift cameras off, unfreezes
     // the onscreen clocks and empties the stuck/upside-down car checks.
     exec_all(0x04C7, {0});      // SWITCH_SECURITY_CAMERA 0
@@ -521,6 +533,22 @@ void World::mission_cleanup() {
     mission_objects_.clear();
 }
 
+// Once a second: VC:MP reporter changes of the story's cars; once a minute the
+// line (docs/SERVER_AUTHORITY_RESEARCH.md, first steps).
+void World::server_census() {
+    for (int32_t v : script_cars_) {
+        const int32_t src = vc_->GetVehicleSyncSource(v);
+        auto [it, fresh] = car_reporter_.try_emplace(v, src);
+        if (!fresh && it->second != src) ++reporter_changes_, it->second = src;
+    }
+    std::erase_if(car_reporter_, [&](const auto& e) { return !script_cars_.count(e.first); });
+    if (now_ - census_at_ < 60000) return;
+    census_at_ = now_;
+    log("[coop] server census: %u client answers waited for, avg %u ms, max %u ms (%04X); %zu script cars, %d reporter changes",
+        exec_waits_, exec_waits_ ? exec_wait_sum_ / exec_waits_ : 0u, exec_wait_max_, exec_wait_op_, car_reporter_.size(), reporter_changes_);
+    exec_waits_ = exec_wait_sum_ = exec_wait_max_ = 0, exec_wait_op_ = 0, reporter_changes_ = 0;
+}
+
 // /restartstory and a load: delete every entity the running story left in the
 // world. Walks the VC:MP pools rather than our own lists, so nothing is
 // orphaned. The bookkeeping goes with the World, which both callers destroy next.
@@ -546,6 +574,11 @@ int32_t World::create_vehicle(int32_t model, int32_t world, float x, float y, fl
     const int32_t id = vc_->CreateVehicle(model, world, x, y, z, angle, c1, c2);
     if (id >= 0 && vehicle_created) vehicle_created(id);
     forget_car(id), standins_.erase(id);   // a reused id: no marks left from its last car (a released one would be swept)
+    // ... nor the car-generator marks of a cleared car that had the id (a stale one
+    // would hide or bring back this car; 2026-10-02 run, GENERL3's Diaz car 89).
+    cleared_cargens_.erase(id);
+    for (auto& [h, g] : cargens_)
+        if (g.vehicle == id && id >= 0) g.vehicle = -1;
     return id;
 }
 
@@ -628,10 +661,12 @@ bool World::call(scm::Thread& t, const scm::Instruction& ins) {
         // camera (CStreaming::Update reads TheCamera, and VC:MP only repoints
         // that read at its own camera), so a scene far from the player loads.
         cutscene_start_ = cutscene_said_ = std::max<uint32_t>(vm_.now, 1);
+        cutscene_skipped_ = false;
         return false;
-    case 0x02E8: out_i(0, cutscene_start_ ? int32_t(vm_.now - cutscene_start_) : 0); return false;   // GET_CUTSCENE_TIME
-    case 0x02E9: return !cutscene_start_ || vm_.now - cutscene_said_ > 6000;                         // HAS_CUTSCENE_FINISHED
-    case 0x056A: return false;                                    // WAS_CUTSCENE_SKIPPED
+    // Skipped (CUTSCENE_SKIP): its clock jumps past every subtitle, as SP's skip sets it to the end.
+    case 0x02E8: out_i(0, !cutscene_start_ ? 0 : cutscene_skipped_ ? 10000000 : int32_t(vm_.now - cutscene_start_)); return false;   // GET_CUTSCENE_TIME
+    case 0x02E9: return !cutscene_start_ || cutscene_skipped_ || vm_.now - cutscene_said_ > 6000;    // HAS_CUTSCENE_FINISHED
+    case 0x056A: return cutscene_skipped_;                        // WAS_CUTSCENE_SKIPPED
     case 0x02EA:                                                  // CLEAR_CUTSCENE
         cutscene_start_ = 0, debug_stay = false;
         return false;
