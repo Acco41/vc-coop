@@ -30,6 +30,7 @@ logs_saved/
 # Local dev scripts and working docs (not published yet)
 client/play1.bat
 client/play2.bat
+client/play82.bat
 client/launch2.bat
 docs/
 client/arrange.ps1
