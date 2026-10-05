@@ -92,15 +92,37 @@ void World::on_pickup_picked(int32_t pickup, int32_t player) {
         (p.model == MI_PICKUP_KILLFRENZY && (player != leader() || on_mission() || frenzy_on_)) ||   // the leader starts rampages
         (p.type == PICKUP_ASSET_REVENUE && p.revenue < 10.0f))
         return;
-    // ponytail: the game asks for the collect button (PU_CF1) before a weapon
-    // replaces a different one in the same slot; here it replaces it at once.
     const int32_t w = weapon_for_model(p.model);
     const bool weapon = w > 0 && w < 37;
+    // SP CPickup::Update: a different gun in that slot (with rounds, or any in a slot
+    // that merges ammo) stays until the player presses collect (PU_CF1); a merging
+    // slot takes the pickup's rounds at once. update_pickups sees the button.
+    bool swap = false;
+    if (weapon && p.type != PICKUP_IN_SHOP && p.type != PICKUP_MONEY) {
+        const int32_t slot = WEAPON_SLOT[w], have = vc_->GetPlayerWeaponAtSlot(player, slot);
+        const bool merges = slot >= 4 && slot <= 6;
+        if (have > 0 && have != w && (merges || vc_->GetPlayerAmmoAtSlot(player, slot) > 0)) {
+            if (merges && !p.ammo_taken) {
+                vc_->GivePlayerWeapon(player, have, p.quantity ? p.quantity : AMMO_ON_STREET[w]);
+                p.ammo_taken = true;
+            }
+            if (swap_ok_ != h) {
+                if (swap_pending_[player] != h) message(MSG_HELP, text("PU_CF1"), player);
+                swap_pending_[player] = h;
+                return;
+            }
+            swap = true;
+        }
+    }
+    swap_pending_.erase(player);
+    // After its rounds went into the old gun, the new one comes with what the slot holds
+    // (ponytail: 1 round; GTA's GiveWeapon keeps a merging slot's total).
+    const int32_t q_swap = swap && p.ammo_taken ? 1 : 0;
     // SP CPickup::Update: no weapon pickups during a frenzy (2026-10-01: a colt
     // replaced the rampage's M4 and the rampage could not go on). Only the
     // starter runs the frenzy.
     if (weapon && frenzy_on_ && player == frenzy_player_) return;
-    const int32_t q = p.quantity;
+    const int32_t q = q_swap ? q_swap : p.quantity;
     switch (p.type) {
     case PICKUP_IN_SHOP:
         if (vc_->GetPlayerMoney(player) < COST_OF_WEAPON[w]) {
@@ -181,6 +203,27 @@ void World::update_pickups(uint32_t dt) {
         const bool held = button_held(pl, 4);
         pressed[pl] = (held && !collect_held_[pl]) || collect_debug_.erase(pl);
         collect_held_[pl] = held;
+    }
+    // A weapon pickup waiting for collect (PU_CF1): taken on the press while the
+    // player still stands on it [SP: within 1.8 u squared horizontally, 2 u up].
+    for (auto sp = swap_pending_.begin(); sp != swap_pending_.end();) {
+        const int32_t pl = sp->first, h = sp->second;
+        auto pk = pickups_.find(h);
+        float x, y, z;
+        const bool on = pk != pickups_.end() && !pk->second.hidden && pos_of(pl, x, y, z) &&
+                        (x - pk->second.x) * (x - pk->second.x) + (y - pk->second.y) * (y - pk->second.y) < 1.8f &&
+                        std::fabs(z - pk->second.z) < 2.0f;
+        if (!on) {
+            sp = swap_pending_.erase(sp);
+            continue;
+        }
+        ++sp;
+        if (pressed[pl]) {
+            swap_ok_ = h;
+            on_pickup_picked(pk->second.id, pl);   // may erase this player's entry
+            swap_ok_ = 0;
+            break;   // the map changed; the rest wait a frame
+        }
     }
     const bool away = on_mission();
     for (auto it = pickups_.begin(); it != pickups_.end();) {

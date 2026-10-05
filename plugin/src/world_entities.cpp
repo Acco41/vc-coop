@@ -25,7 +25,7 @@ void World::on_standin_state(int32_t player, const uint8_t* p, size_t n) {
             const int32_t src = vc_->GetVehicleSyncSource(v);
             if (script_cars_.count(v) && (src < 0 || !vc_->IsPlayerConnected(src)) && std::isfinite(xyz[0]) &&
                 std::isfinite(xyz[1]) && std::isfinite(xyz[2]))
-                vc_->SetVehiclePosition(v, xyz[0], xyz[1], xyz[2], 0);
+                vc_->SetVehiclePosition(v, xyz[0], xyz[1], xyz[2], 0), follow_car(v, xyz);
             continue;
         }
         if (e[14] & 2) {   // the real car streamed in there and took over
@@ -49,9 +49,19 @@ void World::on_standin_state(int32_t player, const uint8_t* p, size_t n) {
             vc_->DeleteVehicle(v);
             log("[coop] stand-in of vehicle %d wrecked or gone: deleted, IS_CAR_DEAD true", v);
         } else if (std::isfinite(xyz[0]) && std::isfinite(xyz[1]) && std::isfinite(xyz[2])) {
-            vc_->SetVehiclePosition(v, xyz[0], xyz[1], xyz[2], 0);
+            vc_->SetVehiclePosition(v, xyz[0], xyz[1], xyz[2], 0), follow_car(v, xyz);
         }
     }
+}
+
+void World::follow_car(int32_t v, const float* xyz) {
+    auto [it, fresh] = followed_cars_.try_emplace(v, FollowedCar{xyz[0], xyz[1], xyz[2], now_, 0.0f});
+    FollowedCar& f = it->second;
+    if (fresh || now_ - f.at < 100) return;   // two reports at least 0.1 s apart
+    const float dt = (now_ - f.at) / 1000.0f;
+    f.speed = dt > 2.0f ? 0.0f : std::sqrt((xyz[0] - f.x) * (xyz[0] - f.x) + (xyz[1] - f.y) * (xyz[1] - f.y) +
+                                           (xyz[2] - f.z) * (xyz[2] - f.z)) / dt;   // units per second
+    f.x = xyz[0], f.y = xyz[1], f.z = xyz[2], f.at = now_;
 }
 
 void World::drop_standin(int32_t v) {
@@ -338,6 +348,12 @@ std::optional<bool> World::call_entities(scm::Thread& t, const scm::Instruction&
         int32_t v = vehicle(I(0));
         return v < 0 || vc_->IsVehicleWrecked(v);
     }
+    case 0x03F3: {                                                // GET_CAR_COLOURS
+        int32_t c1 = 0, c2 = 0;
+        if (int32_t v = vehicle(I(0)); v >= 0) vc_->GetVehicleColour(v, &c1, &c2);
+        out_i(1, c1), out_i(2, c2);
+        return false;
+    }
     case 0x00AA: {                                                // GET_CAR_COORDINATES
         float x, y, z;
         entity_pos(I(0), x, y, z);
@@ -381,7 +397,11 @@ std::optional<bool> World::call_entities(scm::Thread& t, const scm::Instruction&
         int32_t v = vehicle(I(0));
         float sx = 0, sy = 0, sz = 0;
         if (v >= 0) vc_->GetVehicleSpeed(v, &sx, &sy, &sz, 0);
-        out_f(1, std::sqrt(sx * sx + sy * sy + sz * sz) * GAME_SPEED_TO_METERS_PER_SECOND);
+        float speed = std::sqrt(sx * sx + sy * sy + sz * sz) * GAME_SPEED_TO_METERS_PER_SECOND;
+        if (auto f = followed_cars_.find(v); f != followed_cars_.end() && now_ - f->second.at < 1500 &&
+                                             (standins_.count(v) || vc_->GetVehicleSyncSource(v) < 0))
+            speed = f->second.speed;   // positions copied from the leader's game: VC:MP's speed stays 0
+        out_f(1, speed);
         return false;
     }
     case 0x01F3: return false;   // IS_CAR_IN_AIR_PROPER: SP checks wheel-collision records; ponytail: not visible to the server, always false
@@ -464,6 +484,20 @@ std::optional<bool> World::call_entities(scm::Thread& t, const scm::Instruction&
         out_f(1, x), out_f(2, y), out_f(3, z);
         return false;
     }
+    case 0x035C:                                                  // PLACE_OBJECT_RELATIVE_TO_CAR (heading only, as 0x0407)
+        if (int32_t o = object(I(0)), v = vehicle(I(1)); o >= 0 && v >= 0) {
+            float x, y, z, rx, ry, rz;
+            vc_->GetVehiclePosition(v, &x, &y, &z), vc_->GetVehicleRotationEuler(v, &rx, &ry, &rz);
+            const float c = std::cos(rz), s = std::sin(rz);
+            vc_->SetObjectPosition(o, x + F(2) * c - F(3) * s, y + F(2) * s + F(3) * c, z + F(4));
+        }
+        return false;
+    // Server objects have no physics: a dropped object stays where it was let go
+    // and counts as landed at once (SERG3's bombs: drop them low over the target).
+    // ponytail: no fall; a real one needs the leader's client to simulate it.
+    case 0x04DA: return object(I(0)) >= 0;                        // HAS_OBJECT_COLLIDED_WITH_ANYTHING
+    case 0x0381: case 0x050E: case 0x04D9: case 0x0550: return false;   // SET_OBJECT_VELOCITY, SORT_OUT_OBJECT_COLLISION_WITH_CAR,
+                                                                  // SET_OBJECT_RECORDS_COLLISIONS, FREEZE_OBJECT_POSITION: no physics
     case 0x01BC:                                                  // SET_OBJECT_COORDINATES
         if (int32_t o = object(I(0)); o >= 0) vc_->SetObjectPosition(o, F(1), F(2), F(3));
         return false;
@@ -474,7 +508,12 @@ std::optional<bool> World::call_entities(scm::Thread& t, const scm::Instruction&
         if (int32_t o = object(I(0)); o >= 0) vc_->RotateObjectToEuler(o, F(1) * DEG2RAD, F(2) * DEG2RAD, F(3) * DEG2RAD, 0);
         return false;
     case 0x03CA: return object(I(0)) >= 0 && vc_->CheckEntityExists(vcmpEntityPoolObject, object(I(0)));   // DOES_OBJECT_EXIST
-    case 0x01C4: case 0x01C7: return false;                       // MARK_OBJECT_AS_NO_LONGER_NEEDED / DONT_REMOVE_OBJECT
+    case 0x01C4: return false;                                    // MARK_OBJECT_AS_NO_LONGER_NEEDED
+    case 0x01C7:                                                  // DONT_REMOVE_OBJECT: off the mission's cleanup list [SP]
+        // INITIAL (mission 0) makes the bridge blockers and keeps them this way; INTRO's
+        // cleanup deleted all 44 (2026-10-05: open bridges after /startstory, not /setup).
+        if (int32_t o = object(I(0)); o >= 0) mission_objects_.erase(o);
+        return false;
     case 0x034D: {                                                // ROTATE_OBJECT: step toward the target heading, condition = reached it
         const int32_t obj = object(I(0));
         if (obj < 0) return false;

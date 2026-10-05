@@ -162,6 +162,17 @@ void World::update_garages() {
                 }
             break;
         case 1:   // open
+            if (g.type == 1 && v >= 0) {   // measurement: why a drop-off garage stays open (COL_4 bot runs 112/119)
+                static std::map<int32_t, uint32_t> said;
+                if (now_ - said[h] > 5000) {
+                    said[h] = now_;
+                    std::string where;
+                    for (const Near& n : near)
+                        where += " p" + std::to_string(n.id) + (g.inside(n.x, n.y, n.z, 2.0f) ? " within 2 u" : " out") + (n.car == v ? " (in it)" : "");
+                    log("[coop] garage %d open: target car %d at %.1f %.1f %.1f, inside %d, someone in it %d, all players out %d;%s", h, v, vx,
+                        vy, vz, int(target_inside), int(anyone_in_target), int(all_outside), where.c_str());
+                }
+            }
             if (g.type == 1 && all_far) {
                 start(2);
             } else if ((g.type == 1 || g.type == 23 || list >= 0) && target_inside && !anyone_in_target && all_outside) {

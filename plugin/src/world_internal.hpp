@@ -53,6 +53,9 @@ inline constexpr int32_t WEAPON_MODEL[37] = {-1,  259, 260, 261, 262, 263, 264, 
 // [SP: AmmoForWeapon, AmmoForWeapon_OnStreet, CostOfWeapon]
 inline constexpr int32_t AMMO_FOR_WEAPON[38] = {0,  1,  1,  1,   1,   1,   1,   1,   1,   1,  1,   1,    8, 8,   8,   8, 8,  68, 24,
                                          32, 28, 20, 200, 120, 120, 120, 120, 120, 40, 28, 8, 300, 200, 1000, 1, 400, 36, 0};
+// Weapon slot per weapon type (the game's data/weapon.dat, last column); slots 4-6 merge ammo.
+inline constexpr int32_t WEAPON_SLOT[37] = {0, 0, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 2, 2, 2, 2, 2, 3, 3,
+                                            4, 4, 4, 5, 5, 5, 5, 6, 6, 8, 8, 7, 7, 7, 7, 9, 7, 9};
 inline constexpr int32_t AMMO_ON_STREET[38] = {0,  1,  1,  1,  1,  1,  1,  1,  1,  1,  1, 1, 4,   4,   4,   4, 4,   34, 12,
                                         16, 14, 10, 100, 60, 60, 60, 60, 60, 20, 14, 4, 150, 100, 500, 1, 400, 36, 0};
 inline constexpr int32_t COST_OF_WEAPON[40] = {0,    10,   10,    10,    10,   10,   10,   10,    10,   10,
@@ -141,6 +144,12 @@ inline const std::set<uint16_t> CLIENT_COMMANDS = {
     // Where the player looks: the head turn is the client's own ped. Its
     // counterpart PLAYER_LOOK_AT_CHAR_ALWAYS already goes by its char argument.
     0x0230,                                   // STOP_PLAYER_LOOKING
+    // Game-side state a script sets for the game's own use (2026-10-04, hit by the bot runs):
+    // the stadium's scroll bar, the riot crowd (LAWYER4), the next car of a model's components.
+    0x054D, 0x0552, 0x0506,                   // SET_TONIGHTS_EVENT, SET_RIOT_INTENSITY, SET_CAR_MODEL_COMPONENTS
+    // The car's last weapon damage lives in the game (CVehicle::m_nLastWeaponDamage): the
+    // leader's copy answers.
+    0x031E, 0x0468,                           // HAS_CAR_BEEN_DAMAGED_BY_WEAPON, CLEAR_CAR_LAST_WEAPON_DAMAGE
     0x0524, 0x0525, 0x0522,                   // ATTACH_CUTSCENE_OBJECT_TO_BONE/COMPONENT, DISABLE_CUTSCENE_SHADOWS
     0x04E4, 0x058A, 0x0598,                   // REQUEST_COLLISION, ADD_BIG_GUN_FLASH, CREATE_DUST_EFFECT_FOR_CUTSCENE_HELI
     0x044D, 0x0169,                           // LOAD_SPLASH_SCREEN, SET_FADING_COLOUR (2 2 2 = show the splash, at once)
@@ -194,6 +203,9 @@ inline const std::set<uint16_t> CLIENT_COMMANDS = {
     // The phone call (cellfon, &12 = the player): GTA's PED_ANSWER_MOBILE state
     // puts the phone in the hand and blocks sprinting, attacking and entering cars.
     0x052B,                                   // SET_CHAR_ANSWERING_MOBILE
+    // Street phones (CPhoneInfo, client-local): GRAB_PHONE's index is shadowed like a
+    // fire's, and each game rings its own phone (sound and the handset's shake).
+    0x024A, 0x0405, 0x024E,                   // GRAB_PHONE, TURN_PHONE_ON, TURN_PHONE_OFF
     // M7 S1: GTA's own population setup, run by each client's game (its CTheZones,
     // path nodes, gang table, ped threat table). Journaled (below), so a client
     // that joins later, or a load, gets the story's current setup.

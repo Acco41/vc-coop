@@ -212,6 +212,20 @@ void World::draw_sphere(float x, float y, float z, float r) {
 }
 
 
+void World::drop_mission_blips() {
+    int n = 0;
+    for (auto it = blips_.begin(); it != blips_.end();) {
+        if (!it->second.mission) {
+            ++it;
+            continue;
+        }
+        if (it->second.index >= 0) vc_->DestroyCoordBlip(it->second.index);
+        if (it->second.checkpoint >= 0) vc_->DeleteCheckPoint(it->second.checkpoint);
+        it = blips_.erase(it), ++n;
+    }
+    if (n) log("[coop] debug: %d blip(s) of the ended mission removed", n);
+}
+
 std::optional<bool> World::call_hud(scm::Thread& t, const scm::Instruction& ins, [[maybe_unused]] int32_t L) {
     CALL_LOCALS
     switch (ins.opcode) {
@@ -221,6 +235,7 @@ std::optional<bool> World::call_hud(scm::Thread& t, const scm::Instruction& ins,
         b.target = I(0), b.colour = 4, b.display = I(2);
         if (b.kind == 2 && (A[0].type == scm::GLOBAL_VAR || A[0].type == scm::LOCAL_VAR))
             b.key = A[0].type == scm::GLOBAL_VAR ? uint32_t(A[0].i) : 0x80000000u | t.id << 5 | uint32_t(A[0].i);
+        b.mission = t.is_mission;
         const int32_t h = record();
         show_blip(blips_[h] = b);
         out_i(3, h);
@@ -265,6 +280,7 @@ std::optional<bool> World::call_hud(scm::Thread& t, const scm::Instruction& ins,
         size_t out = 3;
         if (ins.opcode == 0x0167) b.display = I(4), out = 5;   // [SP SetCoordBlip: the colour argument is dropped, magenta]
         else if (ins.opcode != 0x018A && ins.opcode != 0x0189) b.sprite = I(3), out = 4, b.scale = 1;   // the sprite variants
+        b.mission = t.is_mission;
         int32_t h = record();
         show_blip(blips_[h] = b);
         out_i(out, h);
@@ -276,6 +292,7 @@ std::optional<bool> World::call_hud(scm::Thread& t, const scm::Instruction& ins,
         b.colour = 4;   // [SP SetEntityBlip: yellow]
         if (b.kind == 2 && (A[0].type == scm::GLOBAL_VAR || A[0].type == scm::LOCAL_VAR))
             b.key = A[0].type == scm::GLOBAL_VAR ? uint32_t(A[0].i) : 0x80000000u | t.id << 5 | uint32_t(A[0].i);
+        b.mission = t.is_mission;
         int32_t h = record();
         show_blip(blips_[h] = b);
         out_i(1, h);

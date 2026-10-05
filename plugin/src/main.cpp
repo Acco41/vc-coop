@@ -392,6 +392,12 @@ void sync_vehicle_radio(int32_t vehicle) {
 
 void on_enter_vehicle(int32_t player, int32_t vehicle, int32_t slot) {
     if (ambient_cars.count(vehicle)) coop::log("[coop] ambient car %d: player %d entered, seat %d", vehicle, player, slot);
+    // A station the script just chose goes on the car (SP m_bRadioSetByScript: INTRO's 9
+    // keeps Ken's car quiet in the last scene; the car's own station played, 2026-10-05).
+    if (const int32_t station = world ? world->script_radio() : -1; station >= 0) {
+        const vcmpError e = vc->SetVehicleRadio(vehicle, station);
+        coop::log("[coop] radio: vehicle %d set to the script's station %d (error %d)", vehicle, station, int(e));
+    }
     sync_vehicle_radio(vehicle);
 }
 
@@ -493,13 +499,16 @@ std::vector<scm::Instruction> decode_region(uint32_t start) {
 
 // Ends the running mission (its thread only: no mission cleanup, debug use).
 void end_mission() {
+    bool ended = false;
     for (auto& t : vm->threads)
-        if (t->mission_flag) {
+        if (t->mission_flag && t->alive) {
             coop::log("[coop] debug: ending mission '%s'", t->name.c_str());
             t->alive = false;
+            ended = true;
         }
     vm->mission_running = false;
     if (world) world->mission_cleanup();
+    if (world && ended) world->drop_mission_blips();   // its own cleanup never ran
 }
 
 void start_mission(int32_t id, const std::string& name) {
@@ -716,8 +725,8 @@ uint8_t on_command(int32_t id, const char* text) {
             {"fail", {"/fail (leader): the running mission fails as if the leader died (its own fail path)."}},
             {"pass", {"/pass (leader): the running mission jumps to its passed block: reward, then cleanup."}},
             {"mission", {"/mission (leader): the running mission, its address, the command it is on, GOSUB depth."}},
-            {"warp", {"/warp (leader): lists the contact points and radar icons, numbered.",
-                      "/warp N or /warp PLACE (part of the area name): brings the whole team there."}},
+            {"warp", {"/warp (leader): lists the mission's blips and story pickups, then contacts and icons.",
+                      "/warp N or /warp WORDS (part of a description, e.g. avery): brings the team there."}},
             {"time", {"/time HH [MM] (leader): sets the clock for everyone."}},
             {"weather", {"/weather 0-5 (leader): 0 sunny, 1 cloudy, 2 rain, 3 fog, 4 extra sunny, 5 hurricane."}},
             {"health", {"/health (leader): every spawned player's health to 100 (the story's cap)."}},

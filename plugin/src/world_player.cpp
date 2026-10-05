@@ -16,7 +16,41 @@ std::optional<bool> World::call_player(scm::Thread& t, const scm::Instruction& i
     // ponytail: the server can't see that, so approximate with alive+spawned.
     case 0x03EE: return L >= 0 && vc_->GetPlayerHealth(L) > 0;    // CAN_PLAYER_START_MISSION
     case 0x057B: return respray_minimum() > team_wanted_;         // WANTED_STARS_ARE_FLASHING: a respray's minimum [SP]
-    case 0x0241: return false;                                    // IS_PLAYER_IN_REMOTE_MODE: no remote-control vehicles
+    // Remote-control vehicles (SERG3's RC Goblin). SP leaves the player standing
+    // and moves the camera to the toy; VC:MP has no remote mode, so the leader
+    // sits in it and is put back where they stood when the story removes it.
+    // ponytail: the leader's ped rides along in the toy; a real remote mode would
+    // need the client to drive a car it is not in.
+    case 0x0241: return L >= 0 && rc_car_ >= 0 && in_car(L) && vc_->GetPlayerVehicleId(L) == rc_car_;   // IS_PLAYER_IN_REMOTE_MODE
+    case 0x046E: {                                                // GIVE_REMOTE_CONTROLLED_MODEL_TO_PLAYER
+        if (L < 0) return false;
+        if (rc_car_ >= 0) vc_->DeleteVehicle(rc_car_), mission_cars_.erase(rc_car_), script_cars_.erase(rc_car_);
+        pos_of(L, rc_back_[0], rc_back_[1], rc_back_[2]);
+        const int32_t m = model(I(5));
+        rc_car_ = create_vehicle(m, WORLD_ID, F(1), F(2), F(3) + vehicle_base_[m], F(4) * DEG2RAD, -1, -1);
+        if (rc_car_ >= 0) {
+            if (t.is_mission) mission_cars_.insert(rc_car_);
+            script_cars_.insert(rc_car_);
+            vc_->SetVehicleIdleRespawnTimer(rc_car_, 0x7FFFFFFF);
+            vc_->PutPlayerInVehicle(L, rc_car_, 0, 1, 1);
+        }
+        log("[coop] RC: model %d at (%.1f, %.1f, %.1f) for player %d: vehicle %d", m, F(1), F(2), F(3), L, rc_car_);
+        return false;
+    }
+    case 0x0484:                                                  // GET_REMOTE_CONTROLLED_CAR
+        out_i(1, rc_car_ >= 0 ? vehicle_handle(rc_car_) : -1);
+        return false;
+    case 0x04DB:                                                  // REMOVE_RC_BUGGY
+        if (rc_car_ >= 0) {
+            const bool rode = L >= 0 && in_car(L) && vc_->GetPlayerVehicleId(L) == rc_car_;
+            if (rode) vc_->RemovePlayerFromVehicle(L);
+            drop_standin(rc_car_), vc_->DeleteVehicle(rc_car_), mission_cars_.erase(rc_car_), script_cars_.erase(rc_car_);
+            if (rode) vc_->SetPlayerPosition(L, rc_back_[0], rc_back_[1], rc_back_[2]);
+            rc_car_ = -1;
+        }
+        return false;
+    case 0x048A: return false;                                    // SET_ENABLE_RC_DETONATE: no detonate key in VC:MP
+    case 0x0585: return in_car(L) && button_held(L, 17);          // IS_IN_CAR_FIRE_BUTTON_PRESSED: pad button 17 (fire)
     case 0x0054: {                                                // GET_PLAYER_COORDINATES
         float x, y, z;
         pos_of(L, x, y, z);
@@ -97,7 +131,15 @@ std::optional<bool> World::call_player(scm::Thread& t, const scm::Instruction& i
                 float sx = 1, sy = 0, sz = 0;
                 if (car) vc_->GetVehicleSpeed(vc_->GetPlayerVehicleId(p), &sx, &sy, &sz, 0);
                 else vc_->GetPlayerSpeed(p, &sx, &sy, &sz);
-                if (sx * sx + sy * sy + sz * sz > 0.0001f) return false;
+                if (sx * sx + sy * sy + sz * sz > 0.0001f) {
+                    // Measurement: in the box but moving (KENT1 bot runs: the bot stood on Lance's spot and the
+                    // free-Lance cutscene never began). At most every 5 s per check.
+                    static std::map<uint64_t, uint32_t> said;
+                    uint32_t& at = said[uint64_t(ins.opcode) << 32 | ins.offset];
+                    if (std::fabs(x - cx) <= rx && std::fabs(y - cy) <= ry && (!three || std::fabs(z - cz) <= rz) && now_ - at > 5000)
+                        at = now_, log("[coop] locate %04X: player %d in the area but not stopped (speed %.3f %.3f %.3f)", ins.opcode, p, sx, sy, sz);
+                    return false;
+                }
             }
             return std::fabs(x - cx) <= rx && std::fabs(y - cy) <= ry && (!three || std::fabs(z - cz) <= rz);
         });
@@ -167,7 +209,18 @@ std::optional<bool> World::call_player(scm::Thread& t, const scm::Instruction& i
                 vc_->SetPlayerOption(p, vcmpPlayerOptionControllable, uint8_t(I(1) != 0));
         return false;
     case 0x02A3:                                                  // SWITCH_WIDESCREEN
-        for (int32_t p : players()) vc_->SetPlayerOption(p, vcmpPlayerOptionWidescreen, uint8_t(I(0) != 0));
+        // Some scripted scenes came without bars (2026-10-05: LAWYER2 after the phone,
+        // BARON2's heli, SERG1). Guess, unmeasured: VC:MP keeps "on" from an earlier
+        // scene that the clients cleared themselves, and drops a set to the same value.
+        // So "on" goes through "off" first, and the old state is logged.
+        for (int32_t p : players()) {
+            const bool was = vc_->GetPlayerOption(p, vcmpPlayerOptionWidescreen) != 0;
+            if (I(0)) {
+                if (was) log("[coop] SWITCH_WIDESCREEN 1 in '%s': player %d's VC:MP widescreen was already on", t.name.c_str(), p);
+                vc_->SetPlayerOption(p, vcmpPlayerOptionWidescreen, 0);
+            }
+            vc_->SetPlayerOption(p, vcmpPlayerOptionWidescreen, uint8_t(I(0) != 0));
+        }
         return false;
     case 0x0109:                                                  // ADD_SCORE: everyone gets paid, a shop charges its buyer
         for (int32_t p : players())

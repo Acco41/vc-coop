@@ -117,12 +117,53 @@ int World::creates_ped_arg(const scm::Instruction& ins) const {
 
 bool World::remote(scm::Thread& t, const scm::Instruction& ins, bool& result) {
     if (!client_side(t, ins)) return false;
+    if (ins.opcode == 0x041E) {   // SET_RADIO_CHANNEL: see script_radio
+        // SetRadioChannelByScript (1.0 0x5FC980) turns 9 (the MP3 player) into 10, city
+        // ambience: no radio. VC:MP never applies the game's script station (client log
+        // 2026-10-05: "by script 1" held all run); the car's VC:MP radio decides.
+        script_radio_ = vm_.get_int(t, ins.args[0]) == 9 ? 10 : vm_.get_int(t, ins.args[0]);
+        script_radio_at_ = now_;
+        if (const int32_t L = leader(); L >= 0 && in_car(L)) {   // already in the car: now
+            const int32_t v = vc_->GetPlayerVehicleId(L);
+            vc_->SetVehicleRadio(v, script_radio_);
+            const uint8_t locked = vc_->GetVehicleOption(v, vcmpVehicleOptionRadioLocked);   // pushes it (main.cpp sync_vehicle_radio)
+            vc_->SetVehicleOption(v, vcmpVehicleOptionRadioLocked, !locked), vc_->SetVehicleOption(v, vcmpVehicleOptionRadioLocked, locked);
+        }
+    }
     const auto& A = ins.args;
     const size_t outs = ins.info->num_outputs;
     const bool wants_reply = ins.info->is_condition || outs;
     auto key = [&](const scm::Arg& a) {
         return a.type == scm::GLOBAL_VAR ? uint32_t(a.i) : 0x80000000u | t.id << 5 | uint32_t(a.i);
     };
+
+    // ATTACH_CHAR_TO_OBJECT ped object x y z ...: the object is a VC:MP object, no script object in
+    // the games (there is no ARG_OBJECT), so the attach found nothing there. COL_5's Colonel stood in
+    // the sea by his yacht and drowned (bot run 96, "The Colonel is dead!"). The ped goes where the
+    // attach would hold it, frozen. ponytail: right for a still object (the yacht); a moving one needs
+    // the attach itself (the object in the games' pools).
+    if (ins.opcode == 0x04F4 && A.size() >= 5) {
+        float x, y, z, rx = 0, ry = 0, rz = 0;
+        if (const int32_t o = object(vm_.get_int(t, A[1])); o >= 0 && vc_->GetObjectPosition(o, &x, &y, &z) == vcmpErrorNone) {
+            vc_->GetObjectRotationEuler(o, &rx, &ry, &rz);
+            const float ox = vm_.get_float(t, A[2]), oy = vm_.get_float(t, A[3]), oz = vm_.get_float(t, A[4]);
+            const float c = std::cos(rz), s = std::sin(rz);
+            auto real = [](float v) { scm::Arg a{scm::FLOAT}; a.f = v; return a; };
+            scm::Instruction m = ins;
+            m.opcode = 0x00A1, m.info = scm::op_info(0x00A1);   // SET_CHAR_COORDINATES (it adds the ped's base height)
+            m.args = {A[0], real(x + ox * c - oy * s), real(y + ox * s + oy * c), real(z + oz - 1.0f)};
+            bool ignored;
+            remote(t, m, ignored);
+            scm::Arg on{scm::INT8};
+            on.i = 1;
+            m.opcode = 0x04D7, m.info = scm::op_info(0x04D7);   // FREEZE_CHAR_POSITION
+            m.args = {A[0], on};
+            remote(t, m, ignored);
+            log("[coop] ATTACH_CHAR_TO_OBJECT: ped put on object %d at %.1f %.1f %.1f and frozen", o, x + ox * c - oy * s,
+                y + ox * s + oy * c, z + oz);
+            return true;
+        }
+    }
 
     if (auto it = pending_.find(t.id); it != pending_.end() && it->second.ip == ins.offset) {
         Pending& p = it->second;
@@ -255,6 +296,10 @@ bool World::remote(scm::Thread& t, const scm::Instruction& ins, bool& result) {
     // own widescreen state per player, so that one is turned off here too.
     if (ins.opcode == 0x02EA)   // CLEAR_CUTSCENE
         for (int32_t p : players()) vc_->SetPlayerOption(p, vcmpPlayerOptionWidescreen, 0);
+    // And on with the scene: VC:MP writes m_WideScreenOn from that option (client
+    // log), so a scene with the option off showed the HUD (INTRO's INT_A, 2026-10-05).
+    if (ins.opcode == 0x02E7)   // START_CUTSCENE
+        for (int32_t p : players()) vc_->SetPlayerOption(p, vcmpPlayerOptionWidescreen, 1);
     if (!ask) return false;
     pending_[t.id] = Pending{request, ins.offset, L, vm_.now, false, false, {}};
     vm_.retry = true;

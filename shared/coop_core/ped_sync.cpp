@@ -10,6 +10,9 @@ namespace coop_core {
 
 Game* game = nullptr;
 
+static std::set<int32_t> frozen_cars, frozen_peds;   // held by far_hold (below, with standin_hold)
+static void ped_hold(int32_t ped, const float* xyz);   // below, with standin_hold
+
 bool creates_ped(uint16_t opcode) {
     return opcode == 0x009A || opcode == 0x0129 || opcode == 0x01C8 || opcode == 0x0376 || opcode == 0x0560 ||
            opcode == 0x0561;
@@ -407,6 +410,7 @@ void ped_tick(const uint8_t* p, uint32_t size) {   // PED_TICK: u8 is_leader
     for (CreatedPed& ped : created_peds) {
         if (find_ped(ped.key) != &ped) continue;   // stale entry of a reused variable
         const PedRead r = read_ped(ped.handle);
+        if (r.ok && !r.dead && !r.in_car) ped_hold(ped.handle, r.xyz);
         if (!r.ok) {
             // Leader: a ped of ours that is gone is dead to the story, as SP's
             // IS_CHAR_DEAD says for a handle with no ped (2026-10-01, THE PARTY:
@@ -485,11 +489,13 @@ void ped_tick(const uint8_t* p, uint32_t size) {   // PED_TICK: u8 is_leader
                     ped.still_since = d < 2.5f ? game->now_ms() : 0;
                     std::memcpy(ped.still_xyz, r.xyz, 12);
                 } else if (ped.still_since && game->now_ms() - ped.still_since > 3000) {
-                    // Stopped there by the game's own measure (it arrived): left as it is.
+                    // Stopped there by the game's own measure (it arrived): left as it is, unless more than
+                    // 0.5 u off: a script's box can be 1 u (BARON1's thief stopped 1.0 u from a waypoint of
+                    // his run, LOCATE_CHAR_ANY_MEANS_3D 1 1 5, and "He got away!" after 60 s: bot run 113).
                     bool stopped = false;
                     scm_run(ScmCode(0x00F0).i(ped.handle).f(ped.goal[0]).f(ped.goal[1]).f(2.5f).f(2.5f).i(0), nullptr, 0, &stopped);
                     ped.walk_goal = false;
-                    if (!stopped) {
+                    if (!stopped || d > 0.5f) {
                         const int32_t at[3] = {float_bits(ped.goal[0]), float_bits(ped.goal[1]), float_bits(-100.0f)};
                         ped_command(0x00A1, ped.handle, at, 3);   // SET_CHAR_COORDINATES (-100: on the ground)
                         char text[144];
@@ -832,7 +838,7 @@ void exec_bookkeeping(const uint8_t* p, uint32_t size, uint16_t opcode, uint32_t
     if (subject_key && OBJECTIVES.count(opcode)) {
         float goal[2] = {};
         bool walk = false;
-        if (opcode == 0x0211) {   // SET_CHAR_OBJ_GOTO_COORD_ON_FOOT char x y
+        if (opcode == 0x0211 || opcode == 0x0239 || opcode == 0x0502) {   // SET_CHAR_OBJ_GOTO_COORD_ON_FOOT / RUN_TO_COORD / SPRINT_TO_COORD char x y
             const std::vector<ExecArgRef> a = exec_args(std::vector<uint8_t>(p, p + size));
             if (a.size() >= 3 && a[1].kind == coop_protocol::ARG_VALUE && a[2].kind == coop_protocol::ARG_VALUE)
                 std::memcpy(&goal[0], p + a[1].at, 4), std::memcpy(&goal[1], p + a[2].at, 4), walk = true;
@@ -846,6 +852,7 @@ void exec_bookkeeping(const uint8_t* p, uint32_t size, uint16_t opcode, uint32_t
     }
     if (made != -1) {
         created_peds.push_back({outs[0], made, -1, false});
+        if (const PedRead r = read_ped(made); r.ok && !r.in_car) ped_hold(made, r.xyz);
         // A follower's copy has no AI of its own: the leader's game runs it, ours
         // follows (CLEAR_CHAR_THREAT_SEARCH: no reacting to threats here either).
         if (!coop_leader && coop_leader_id >= 0) scm_run(ScmCode(0x01ED).i(made));
@@ -867,6 +874,11 @@ void exec_bookkeeping(const uint8_t* p, uint32_t size, uint16_t opcode, uint32_t
         for (CreatedPed& ped : created_peds)
             if (ped.handle == h) ped.last_health = health;
     }
+    if (opcode == 0x04D7 && code.size() >= 7) {   // FREEZE_CHAR_POSITION: the story's own; our far hold lets go of the ped
+        int32_t h;
+        std::memcpy(&h, &code[3], 4);
+        frozen_peds.erase(h);
+    }
     if (opcode == 0x03FE && code.size() >= 12) {   // SET_CHAR_MONEY handle amount: for the death drop
         int32_t h, money;
         std::memcpy(&h, &code[3], 4);
@@ -874,6 +886,132 @@ void exec_bookkeeping(const uint8_t* p, uint32_t size, uint16_t opcode, uint32_t
         for (CreatedPed& ped : created_peds)
             if (ped.handle == h) ped.money = money;
     }
+}
+
+bool exec_prepare(const uint8_t* p, uint32_t size, ExecCall& c) {
+    if (size < 7) return false;
+    std::memcpy(&c.request, p, 4);
+    std::memcpy(&c.opcode, p + 4, 2);
+    c.code.assign(p + 4, p + 6);
+    const uint8_t count = p[6];
+    size_t at = 7;
+    for (uint8_t i = 0; i < count; ++i) {
+        if (at >= size) return false;
+        const uint8_t kind = p[at++];
+        if (kind == coop_protocol::ARG_TEXT) {
+            if (at + 8 > size) return false;
+            c.code.insert(c.code.end(), p + at, p + at + 8);
+            at += 8;
+            continue;
+        }
+        if (kind == coop_protocol::ARG_OUT) {
+            if (at + 4 > size || c.outs.size() >= 16) return false;   // locals 0..15
+            uint32_t key;
+            std::memcpy(&key, p + at, 4);
+            const uint8_t local[3] = {3, uint8_t(c.outs.size()), 0};   // ARGUMENT_LOCALVAR, u16 index
+            c.code.insert(c.code.end(), local, local + 3);
+            c.outs.push_back(key);
+            at += 4;
+            continue;
+        }
+        const size_t need = kind == coop_protocol::ARG_SHADOW ? 8 : kind == coop_protocol::ARG_VEHICLE ? 20 : 4;
+        if (at + need > size) return false;
+        int32_t value = 0;
+        if (kind == coop_protocol::ARG_VALUE) {
+            std::memcpy(&value, p + at, 4);
+        } else if (kind == coop_protocol::ARG_NEAREST_PLAYER) {
+            // A kill order's target: the player nearest the ped (argument 0), ours or
+            // a remote one streamed in here. Only the leader gets these (AI orders).
+            int32_t id = -1;
+            value = i > 0 ? nearest_player(c.first_value, id) : -1;
+            if (value == -1) value = game->player_char(), id = coop_my_id;
+            c.kill_target = id;
+        } else if (kind == coop_protocol::ARG_PLAYER) {
+            // Argument 0 is the command's subject: our own player. A later one is a
+            // ped's target (follow, face, kill, enter its car): the leader's ped, so
+            // every client's copy of a script ped acts on the same player (2026-09-28:
+            // two Mercedes in THE PARTY, two Lances in LAWYER2, one following each player).
+            int32_t leader_id;
+            std::memcpy(&leader_id, p + at, 4);
+            const int32_t target = i > 0 && leader_id >= 0 ? game->player_ped(uint16_t(leader_id)) : -1;
+            value = target != -1 ? target : game->player_char();
+        } else if (kind == coop_protocol::ARG_VEHICLE) {
+            int32_t server_handle, model;
+            float xyz[3];
+            std::memcpy(&server_handle, p + at, 4);
+            std::memcpy(&model, p + at + 4, 4);
+            std::memcpy(xyz, p + at + 8, 12);
+            bool standin = false;
+            value = game->resolve_vehicle(c.opcode, server_handle, model, xyz, &standin);
+            if (value < 0) return false;
+            if (standin) c.on_standin = server_handle;
+        } else if (kind == coop_protocol::ARG_SHADOW) {
+            uint32_t key;
+            std::memcpy(&key, p + at, 4);
+            std::memcpy(&value, p + at + 4, 4);
+            if (auto s = shadow.find(key); s != shadow.end()) value = s->second;
+            if (i == 0) c.subject_key = key;
+        } else {
+            return false;
+        }
+        if (i == 0) c.first_value = value;
+        // SET_PLAYER_AS_LEADER char player: the group follows the leader's ped on
+        // every client (SET_CHAR_AS_LEADER char char), as ARG_PLAYER targets do.
+        if (c.opcode == 0x01DF && i == 1 && !coop_leader && coop_leader_id >= 0)
+            if (const int32_t ped = game->player_ped(uint16_t(coop_leader_id)); ped != -1) value = ped, c.code[0] = 0xDE;
+        at += need;
+        c.code.push_back(1);   // ARGUMENT_INT32 (floats travel as their bits)
+        const uint8_t* v = reinterpret_cast<const uint8_t*>(&value);
+        c.code.insert(c.code.end(), v, v + 4);
+    }
+    c.code.resize(c.code.size() + 16, 0);
+    return true;
+}
+
+// The world is only loaded around the player: a stand-in made 1400 u away fell through it, and
+// VC:MP respawned the hidden server cars it stood for, again and again (COL_4's convoy, run 94).
+// SP gives only a mission script's CREATE_CAR the wait, and only its cleanup list ends it.
+// ponytail: a fixed radius (frozen past 350 u, free inside 300 u), not the loaded collision itself.
+static void far_hold(std::set<int32_t>& frozen, int32_t h, const float* xyz, uint16_t freeze, const char* what) {
+    float me[3];
+    if (!scm_run(ScmCode(0x00A0).i(game->player_char()).out(0).out(1).out(2), reinterpret_cast<int32_t*>(me), 3)) return;   // GET_CHAR_COORDINATES
+    const float dx = xyz[0] - me[0], dy = xyz[1] - me[1], d = std::sqrt(dx * dx + dy * dy);
+    const bool is = frozen.count(h) != 0;
+    if (is == (d > (is ? 300.0f : 350.0f))) return;
+    if (!scm_run(ScmCode(freeze).i(h).i(is ? 0 : 1))) return;   // FREEZE_CAR_POSITION / FREEZE_CHAR_POSITION
+    if (is) frozen.erase(h);
+    else frozen.insert(h);
+    char text[96];
+    std::snprintf(text, sizeof text, "%s 0x%X %s (%.0f u from our player)", what, unsigned(h), is ? "moves again" : "waits frozen", d);
+    game->log(text);
+}
+
+void standin_hold(int32_t car, const float* xyz) { far_hold(frozen_cars, car, xyz, 0x0519, "stand-in"); }
+
+// The same for a story ped on foot: KENT1 makes Lance at the junk yard while the player is 1700 u
+// away, and he fell through its floor to z 0.4 (bot run 137; SP: bIsStaticWaitingForCollision for a
+// mission script's CREATE_CHAR). Frozen at its creation, freed in ped_tick once near.
+static void ped_hold(int32_t ped, const float* xyz) { far_hold(frozen_peds, ped, xyz, 0x04D7, "story ped"); }
+
+void exec_done(const uint8_t* p, uint32_t size, const ExecCall& c, bool ran, bool cond, const int32_t* run_locals) {
+    // Copied first: the bookkeeping runs commands of its own, and a host may hand us the
+    // locals of the script it reuses for them (run 65: the follower's shadows read 0).
+    int32_t locals[16];
+    std::memcpy(locals, run_locals, sizeof locals);
+    if (ran)
+        exec_bookkeeping(p, size, c.opcode, c.subject_key, c.outs, creates_ped(c.opcode) && !c.outs.empty() ? locals[0] : -1,
+                         c.kill_target, c.code);
+    // A faulted command still answers (condition false, outputs as left), so the
+    // server's script goes on instead of waiting out its timeout.
+    std::string reply;
+    append(reply, &c.request, 4);
+    reply += char(cond);
+    reply += char(c.outs.size());
+    for (size_t i = 0; i < c.outs.size(); ++i) {
+        shadow[c.outs[i]] = locals[i];
+        append(reply, &locals[i], 4);
+    }
+    if (c.request) game->send(coop_protocol::EXEC_RESULT, reply);
 }
 
 }  // namespace coop_core

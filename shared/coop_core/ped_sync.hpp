@@ -141,4 +141,35 @@ void ped_damage(const uint8_t* p, uint32_t size);
 void exec_bookkeeping(const uint8_t* p, uint32_t size, uint16_t opcode, uint32_t subject_key, const std::vector<uint32_t>& outs,
                       int32_t made, int32_t kill_target, const std::vector<uint8_t>& code);
 
+// EXEC (an EXEC payload: u32 request, u16 opcode, u8 count, args; coop_protocol.hpp).
+// Server variable key -> this client's value: written by a command's outputs,
+// read back for ARG_SHADOW.
+inline std::map<uint32_t, int32_t> shadow;
+
+// One EXEC turned into the command bytes the game's script engine runs.
+struct ExecCall {
+    uint32_t request = 0;            // 0: no reply wanted
+    uint16_t opcode = 0;
+    std::vector<uint8_t> code;       // the command, with 16 zero bytes after
+    std::vector<uint32_t> outs;      // locals 0.. go to these shadow keys
+    int32_t first_value = 0;         // argument 0 as resolved (the log, model polls)
+    uint32_t subject_key = 0;        // argument 0's shadow key (a script ped's), 0: none
+    int32_t kill_target = -2;        // ARG_NEAREST_PLAYER: the player id it chose (-2: none in it)
+    int32_t on_standin = -1;         // the server handle of a vehicle argument that is our stand-in
+};
+
+// Resolves the arguments: shadows, our player or the leader's ped for ARG_PLAYER,
+// the nearest player for ARG_NEAREST_PLAYER, server vehicles (game->resolve_vehicle).
+// False: malformed, or a vehicle is not here; the EXEC gets no reply (the server
+// falls back after its timeout).
+bool exec_prepare(const uint8_t* p, uint32_t size, ExecCall& c);
+// A stand-in car (at `xyz`) far from our player waits frozen, as SP's mission cars wait
+// (bIsStaticWaitingForCollision) for the collision under them; near again, it moves. Call it for
+// each stand-in from the backend's stand-in loop.
+void standin_hold(int32_t car, const float* xyz);
+// After the host ran c.code (`ran` false: it faulted): the ped bookkeeping, the
+// outputs into `shadow`, and EXEC_RESULT if the server asked. `locals` are the
+// 16 locals after the run.
+void exec_done(const uint8_t* p, uint32_t size, const ExecCall& c, bool ran, bool cond, const int32_t* locals);
+
 }  // namespace coop_core

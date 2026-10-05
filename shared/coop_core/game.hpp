@@ -18,9 +18,24 @@ struct Game {
     virtual uint16_t server_id_of_vehicle(int32_t car) = 0;                 // VC:MP vehicle id, 0 = none
     virtual int32_t vehicle_by_server_handle(int32_t server_handle) = 0;   // 0x10000 + id -> our car, -1 = none
     virtual int32_t standin_server_handle(int32_t car) = 0;                // the server vehicle a stand-in stands for, -1
+    // EXEC's ARG_VEHICLE: our car for a server vehicle (handle, model and position as the server
+    // knows them). For a command that seats an AI ped (CREATE_CHAR_INSIDE_CAR and friends) the
+    // backend may make a stand-in there. -1: not here (the EXEC gets no reply). *on_standin: the
+    // car is a stand-in we already drove for it.
+    virtual int32_t resolve_vehicle(uint16_t opcode, int32_t server_handle, int32_t model, const float* xyz, bool* on_standin) = 0;
     virtual int32_t player_char() = 0;                                     // our player's ped, -1
     virtual int32_t player_ped(uint16_t id) = 0;                           // a remote player's ped here, -1
     virtual int remote_player_peds(int32_t* peds, uint16_t* ids, int max) = 0;
+    // Ambient peds (ambient_sync.hpp): peds this game's own population made, with their model
+    // (not script peds, puppets or players); a ped we made marked as such for the backend's
+    // hooks; whether a ped drives one of our synced traffic cars.
+    virtual int generated_peds(int32_t* handles, int16_t* models, int max) = 0;
+    virtual void mark_script_ped(int32_t ped) = 0;
+    virtual bool traffic_driver(int32_t ped) = 0;
+    // Garages (garage_sync.hpp): CGarages::NumGarages; whether the last respray charged its $100
+    // (the "GA_2" message). -1: unknown.
+    virtual int num_garages() = 0;
+    virtual int respray_charged() = 0;
     virtual void send(uint8_t type, const std::string& payload) = 0;      // a coop message to the server
     virtual void log(const char* text) = 0;
     virtual uint32_t now_ms() = 0;

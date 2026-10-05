@@ -410,6 +410,14 @@ void World::message(int type, const std::string& text, int32_t player) {
         s.resize(VCMP_MESSAGE_MAX);
         if (std::count(s.begin(), s.end(), '~') % 2) s.resize(s.rfind('~'));
     }
+    // A script that prints in a loop shows one text in SP (BARON2's heli lines, every frame); here each
+    // print went to every player (3208 of one line in bot run 105). The same message again within 4 s
+    // is dropped.
+    static std::map<std::string, uint32_t> recent;
+    const std::string key = std::to_string(type) + '|' + std::to_string(player) + '|' + s;
+    if (auto it = recent.find(key); it != recent.end() && now_ - it->second < 4000) return;
+    recent[key] = now_;
+    if (recent.size() > 256) std::erase_if(recent, [&](const auto& e) { return now_ - e.second >= 4000; });
     vc_->SendGameMessage(player, type, "%s", s.c_str());
     if (player == -1 && type == MSG_SUBTITLE) last_subtitle_ = s;
     if (player == -1 && type == MSG_HELP) last_help_ = s;
@@ -746,6 +754,17 @@ bool World::call(scm::Thread& t, const scm::Instruction& ins) {
         out_i(2, -1);   // the phone handle: -1, not whatever the variable held
         return false;
 
+    case 0x035D: return false;   // MAKE_OBJECT_TARGETTABLE: the object is a VC:MP object, no game object to lock on to (no ARG_OBJECT). ponytail: not targettable
+    case 0x03C5: {   // CREATE_RANDOM_CAR_FOR_CAR_PARK x y z heading [SP: a random loaded model, up to 30 random cars]
+        // ponytail: a plain car from a fixed list (VC:MP has no loaded-models list); out of sight it
+        // goes, as SP's random cars (unneeded_cars_).
+        static const int32_t MODELS[] = {140, 142, 151, 169, 175, 197};   // Manana, Esperanto, Washington, Stallion, Admiral, Oceanic
+        // z is the ground: lift the car by its model's base, as CREATE_CAR does (they were half sunk, 2026-10-05).
+        const int32_t m = MODELS[std::rand() % 6];
+        const int32_t v = create_vehicle(m, WORLD_ID, F(0), F(1), F(2) + vehicle_base_[m], F(3) * DEG2RAD, -1, -1);
+        if (v >= 0) unneeded_cars_.insert(v);
+        return false;
+    }
     case 0x0596: case 0x0445: return false;   // IS_PLAYER_IN_SHORTCUT_TAXI, ARE_ANY_CAR_CHEATS_ACTIVATED: no server-side state to check, always false [SP]
 
     case 0x058C: out_f(0, 0.0f); return false;   // GET_PROGRESS_PERCENTAGE: SP reads it from CStats; we keep no stats. ponytail: always reports 0%, wire to a real tally if a completion % matters

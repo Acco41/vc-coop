@@ -29,6 +29,8 @@
 #include <vector>
 
 #include "../../shared/coop_protocol.hpp"
+#include "../../shared/coop_core/ambient_sync.hpp"
+#include "../../shared/coop_core/garage_sync.hpp"
 #include "../../shared/coop_core/ped_sync.hpp"
 
 namespace {
@@ -70,6 +72,11 @@ void log(const char* text) {
             if (m) CloseHandle(m);
         }
         if (file.empty()) file = dir + "vccoop_log.txt";
+        // A new log per game launch (appending grew it past 24 MB, 2026-10-05); the
+        // last launch's stays as *_prev.txt, for a crash found after a restart.
+        std::string prev = file;
+        prev.insert(prev.size() - 4, "_prev");
+        MoveFileExA(file.c_str(), prev.c_str(), MOVEFILE_REPLACE_EXISTING);
     }
     if (FILE* f = std::fopen(file.c_str(), "a")) {
         std::fprintf(f, "%s\n", text);
@@ -230,6 +237,97 @@ void clear_widescreen() {
     const int was = clear_widescreen_guarded(camera, reduction);
     char text[80];
     std::snprintf(text, sizeof text, "widescreen cleared (was %d, screen reduction %.1f%%)", was, reduction);
+    log(text);
+}
+
+int widescreen_on_guarded(const uint8_t* camera) {   // m_WideScreenOn, -1 if unreadable
+    __try {
+        return camera[CAMERA_WIDESCREEN_ON];
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return -1;
+    }
+}
+
+// INTRO's first cutscene showed the HUD (2026-10-05): the log's "widescreen cleared
+// (was 0)" at its CLEAR_CUTSCENE says the flag was already off, so something turned
+// it off mid-scene (the later INT_A had it on). Guess: VC:MP applying its own
+// widescreen option as the player spawns. While a cutscene runs the flag is put
+// back by GTA's own SWITCH_WIDESCREEN 1 (SetWideScreenOn), which also hides the HUD.
+void hold_cutscene_widescreen(bool cutscene) {
+    static bool logged = false;
+    if (!cutscene) {
+        logged = false;
+        return;
+    }
+    if (!is_gta_10()) return;
+    const uint8_t* camera;
+    std::memcpy(&camera, reinterpret_cast<void*>(SCRIPT_DO_FADE_CALL + 1), 4);
+    if (widescreen_on_guarded(camera) != 0) return;
+    scm_run(ScmCode(0x02A3).i(1));   // SWITCH_WIDESCREEN 1
+    if (!logged) {
+        logged = true;
+        log("cutscene: widescreen was off mid-scene; turned back on");
+    }
+}
+
+// PLAY_ANNOUNCEMENT ran (INTRO's "bridges closed", 2026-10-05) and nothing was heard.
+// Measurement: the 1.0 script case (0x6377E5) calls cDMAudio 0x5F9940, which calls
+// cMusicManager::PlayAnnouncement (0x5FA570) on the manager whose address that
+// wrapper loads (`mov ecx, imm` at 0x5F994C). PlayAnnouncement stores the request
+// at +8 only when +0 (initialised) is set and +1 (disabled) and +0xC (announcement
+// in progress) are clear; the radio code plays and clears it later. For 10 s after
+// the command, log those bytes once a second, and the function's first bytes once
+// (VC:MP may have patched it).
+struct AnnounceState { int ok; uint8_t init, disabled, busy, allows, ready, by_script, script_station; uint32_t pending, frontend, playing; uint8_t code[5]; };
+AnnounceState read_announce_guarded() {   // plain frame for __try
+    AnnounceState st{};
+    __try {
+        const uint8_t* wrapper = reinterpret_cast<const uint8_t*>(0x5F994C);
+        if (wrapper[0] != 0xB9) return st;   // not `mov ecx, imm`: another build
+        uint32_t mm;
+        std::memcpy(&mm, wrapper + 1, 4);
+        const uint8_t* m = reinterpret_cast<const uint8_t*>(uintptr_t(mm));
+        st.init = m[0], st.disabled = m[1], st.busy = m[0xC];
+        std::memcpy(&st.pending, m + 8, 4);
+        // The radio service (call at 0x5FB910) plays a pending one only if +0x3996 and
+        // +0x3997 are set (gameplay allows the radio, stream ready) and the frontend
+        // track (+0x3984) is the playing one (+0x3988), or one is in progress.
+        std::memcpy(&st.frontend, m + 0x3984, 4), std::memcpy(&st.playing, m + 0x3988, 4);
+        st.allows = m[0x3996], st.ready = m[0x3997];
+        // SetRadioChannelByScript (0x5FC980): +0x3978 set, station at +0x3979 (9 becomes 10).
+        st.by_script = m[0x3978], st.script_station = m[0x3979];
+        std::memcpy(st.code, reinterpret_cast<const void*>(0x5FA570), 5);
+        st.ok = 1;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    }
+    return st;
+}
+
+DWORD announce_watch_until = 0;
+void announce_watch_frame() {
+    static DWORD next = 0;
+    static bool code_logged = false;
+    if (!announce_watch_until || GetTickCount() < next) return;
+    if (GetTickCount() > announce_watch_until) {
+        announce_watch_until = 0;
+        return;
+    }
+    next = GetTickCount() + 1000;
+    const AnnounceState st = read_announce_guarded();
+    char text[220];
+    if (!st.ok) {
+        log("announcement: music manager unreadable");
+        announce_watch_until = 0;
+        return;
+    }
+    if (!code_logged) {
+        code_logged = true;
+        std::snprintf(text, sizeof text, "announcement: PlayAnnouncement starts %02X %02X %02X %02X %02X (file: 80 39 00 74 13)",
+                      st.code[0], st.code[1], st.code[2], st.code[3], st.code[4]);
+        log(text);
+    }
+    std::snprintf(text, sizeof text, "announcement: initialised %u, disabled %u, in progress %u, pending %u; radio allowed %u, stream ready %u, frontend %u, playing %u; by script %u (station %u)",
+                  st.init, st.disabled, st.busy, st.pending, st.allows, st.ready, st.frontend, st.playing, st.by_script, st.script_station);
     log(text);
 }
 
@@ -1079,8 +1177,6 @@ std::string streaming_info(int model) {
     std::snprintf(text, sizeof text, "model %d: load state %u, flags 0x%02X, cd pos %u size %u", model, e[0], e[1], pos, size);
     return text;
 }
-
-std::map<uint32_t, int32_t> shadow;   // server variable key -> this client's value
 
 // ---- peds and vehicles ------------------------------------------------------
 // CPools::ms_pVehiclePool (0xA0FDE4 in the exe), read from STORE_CAR_CHAR_IS_IN's
@@ -2182,7 +2278,6 @@ void ambient_gates_guarded(AmbientGates& g) {   // plain frame for __try
     }
 }
 
-void amb_peds_counts(int& owned, int& puppets, int& waiting);
 
 void ambient_census() {
     AmbientGates g;
@@ -2719,7 +2814,6 @@ void on_ambient_car_ack(const uint8_t* p, size_t n) {
     }
 }
 
-void ambient_peds_frame();
 
 // The census says the frame rate and how much of it our ambient code takes
 // (2026-09-26: FPS fell after LAWYER4 released its rioters; the profiler and the
@@ -2733,7 +2827,7 @@ void ambient_frame() {   // every frame; the census every 5 s
     if (ambient_on) {
         LARGE_INTEGER a, b;
         QueryPerformanceCounter(&a);
-        ambient_traffic_frame(), ambient_peds_frame();
+        ambient_traffic_frame(), ambient_peds_frame(generating);
         QueryPerformanceCounter(&b);
         ambient_cost.QuadPart += b.QuadPart - a.QuadPart;
     }
@@ -2812,15 +2906,9 @@ void radio_frame() {
     if (placed < 0) radio_clock_tick = 0;
 }
 
-// ---- garages (GARAGES) ---------------------------------------------------------
-// The server owns the garage states (docs/GARAGES_RESEARCH.md); this game only
-// defines each garage once (SET_GARAGE: type 5 runs its own Pay'n'Spray, 19
-// only moves the door) and opens or closes the door when told. 1.0's
-// CGarages::AddOne writes slot NumGarages without a bound: never past 32.
-struct GarageRec { int32_t handle; float c[8]; uint8_t type, flags; };
-struct LocalGarage { float c[8]; int32_t local; uint8_t type; bool rotating, no_camera, open; int32_t handle; };
-std::vector<GarageRec> garage_queue;   // from the message handler, applied in coop_frame
-std::vector<LocalGarage> local_garages;
+// ---- garages (GARAGES; the core's garage_sync.cpp defines them and reports resprays) ----
+// What stays here is 1.0's: the garage count and the respray's charge (the core
+// asks through Game), the passenger's money and the flashing stars.
 
 // CGarages::NumGarages as AddOne reads it: `mov edx, [imm]` at 0x4341ED.
 int num_garages_guarded() {   // plain frame for __try; -1 if the code differs
@@ -2832,21 +2920,6 @@ int num_garages_guarded() {   // plain frame for __try; -1 if the code differs
         return *reinterpret_cast<const int32_t*>(uintptr_t(at));
     } __except (EXCEPTION_EXECUTE_HANDLER) {
         return -1;
-    }
-}
-
-void on_garages(const uint8_t* p, uint32_t n) {
-    if (n < 1 || n != 1 + p[0] * 38u) {   // i32 handle, 8 f32, u8 type, u8 flags
-        static bool said = false;
-        if (!said && (said = true)) log("garages: a GARAGES message of unexpected size, ignored");
-        return;
-    }
-    for (int i = 0; i < p[0]; ++i) {
-        const uint8_t* s = p + 1 + i * 38;
-        GarageRec r;
-        std::memcpy(&r.handle, s, 4), std::memcpy(r.c, s + 4, 32);
-        r.type = s[36], r.flags = s[37];
-        garage_queue.push_back(r);
     }
 }
 
@@ -2945,7 +3018,7 @@ void poll_resprays() {
         respray_stars = -1, unsuspend_at = GetTickCount() + 20000;
     }
     int32_t car = -1, driver = -1;
-    if (ped_command(0x03C0, me, nullptr, 0, &car, 1) < 0) car = -1;   // STORE_CAR_CHAR_IS_IN_NO_SAVE
+    if (ped_command(0x03C0, me, nullptr, 0, &car, 1) < 0) car = -1;   // STORE_CAR_CHAR_IS_IN_NO_SAVE (the money patch)
     if (car > 0) scm_run(ScmCode(0x046C).i(car).out(0), &driver, 1);   // GET_DRIVER_OF_CAR
     const bool passenger = car > 0 && driver != me && GetTickCount() - driver_money_at < 2000;
     static int said = 0;
@@ -2955,79 +3028,11 @@ void poll_resprays() {
         const bool ok = set_suspended_wanted_guarded(ped_pointer_guarded(me), 0);
         log(ok ? "garages: the respray's flashing stars cleared (20 s)" : "garages: the respray's flashing stars could not be cleared");
     }
-    for (const LocalGarage& g : local_garages) {
-        bool done = false;
-        if (g.type != 5 || !scm_run(ScmCode(0x0329).i(g.local), nullptr, 0, &done) || !done) continue;
-        unsuspend_at = GetTickCount() + 20000;
-        // STORE_CAR_CHAR_IS_IN_NO_SAVE (00D9 would make the car a mission car), then
-        // GET_CAR_COLOURS. 2026-09-29's run got no colours through 00D9.
-        int32_t colours[2] = {-1, -1};
-        const int got = car;
-        const bool read = car > 0 && scm_run(ScmCode(0x03F3).i(car).out(0).out(1), colours, 2);
-        const int charged = respray_charged_guarded();
-        std::string msg(reinterpret_cast<const char*>(&g.handle), 4);
-        msg += char(charged == 1);
-        msg.append(reinterpret_cast<const char*>(colours), 8);
-        send_message(coop_protocol::GARAGE_EVENT, msg);
-        char text[160];
-        std::snprintf(text, sizeof text, "garages: respray in local %d (server %d), charged %d, colours %d %d (player 0x%X, car 0x%X, %d, read %d)",
-                      g.local, g.handle, charged, colours[0], colours[1], unsigned(me), unsigned(car), got, int(read));
-        log(text);
-    }
 }
 
-void garages_frame() {
+void client_garages_frame() {
     poll_resprays();
-    if (garage_queue.empty()) return;
-    int count = num_garages_guarded();
-    static int logged = 0;
-    auto say = [&](const char* text) { if (logged < 60 && ++logged) log(text); };
-    if (count < 0) {
-        say("garages: unexpected code at 0x4341ED, garages off");
-        garage_queue.clear();
-        return;
-    }
-    if (count < int(local_garages.size())) {   // the game reset its garages (CGarages::Init)
-        say("garages: the game cleared its garages; defining them again");
-        local_garages.clear();
-    }
-    for (const GarageRec& r : garage_queue) {
-        auto g = std::find_if(local_garages.begin(), local_garages.end(),
-                              [&](const LocalGarage& l) { return std::memcmp(l.c, r.c, sizeof l.c) == 0; });
-        char text[128];
-        if (g == local_garages.end()) {
-            if (count >= 32) {
-                say("garages: 32 already, one not defined");
-                continue;
-            }
-            ScmCode c(0x0219);
-            for (float f : r.c) c.f(f);
-            c.i(r.type).out(0);
-            int32_t local = -1;
-            if (!scm_run(c, &local, 1) || local < 0 || local >= 32) {
-                std::snprintf(text, sizeof text, "garages: SET_GARAGE for server garage %d failed", r.handle);
-                say(text);
-                continue;
-            }
-            ++count;
-            local_garages.push_back({{}, local, r.type, false, false, false, r.handle});
-            g = local_garages.end() - 1;
-            std::memcpy(g->c, r.c, sizeof g->c);
-            std::snprintf(text, sizeof text, "garages: server garage %d is local %d, type %d, at %.0f %.0f", r.handle, local, r.type, r.c[0], r.c[1]);
-            say(text);
-        }
-        g->handle = r.handle;   // a restarted story gives the same garage a new handle
-        if ((r.flags & 1) && !g->rotating) g->rotating = scm_run(ScmCode(0x03BB).i(g->local));   // SET_ROTATING_GARAGE_DOOR
-        if ((r.flags & 2) && !g->no_camera) g->no_camera = scm_run(ScmCode(0x03DA).i(g->local));  // NO_SPECIAL_CAMERA_FOR_THIS_GARAGE
-        const bool open = r.flags & 4;
-        if (g->type != 5 && open != g->open) {   // a Pay'n'Spray runs its own door
-            scm_run(ScmCode(open ? 0x0360 : 0x0361).i(g->local));   // OPEN_GARAGE / CLOSE_GARAGE
-            g->open = open;
-            std::snprintf(text, sizeof text, "garages: local %d door %s", g->local, open ? "opens" : "closes");
-            say(text);
-        }
-    }
-    garage_queue.clear();
+    if (coop_core::garages_frame()) unsuspend_at = GetTickCount() + 20000;   // the respray's stars flash 20 s
 }
 
 // Cars our peds drive made no engine sound (2026-09-28). The engine sounds of a
@@ -3413,6 +3418,35 @@ void wanted_frame() {
 
 // Called by the area-update stub once per frame, with every register and flag
 // saved around it (install_area_hook). Never throws: run_command guards the call.
+// Drive-bys: SP's CPed::RemoveWeaponWhenEnteringVehicle takes the SMG (slot 5) out
+// as the player gets in, and ReplaceWeaponWhenExitingVehicle gives the old weapon
+// back; under VC:MP the player kept the gun in hand (2026-10-05). The same here,
+// by script commands, four times a second.
+void driveby_frame() {
+    static DWORD next = 0;
+    static bool in_car = false;
+    static int32_t stored = -1;   // the weapon before the SMG, -1 = none
+    if (GetTickCount() < next) return;
+    next = GetTickCount() + 250;
+    const int32_t me = player_char();
+    bool now_in = false;
+    if (me == -1 || !scm_run(ScmCode(0x00DF).i(me), nullptr, 0, &now_in)) return;   // IS_CHAR_IN_ANY_CAR
+    if (now_in == in_car) return;
+    in_car = now_in;
+    int32_t current = 0;
+    if (!scm_run(ScmCode(0x0470).i(me).out(0), &current, 1)) return;   // GET_CURRENT_CHAR_WEAPON
+    if (now_in) {
+        int32_t smg[3] = {};   // weapon, ammo, model
+        if (!scm_run(ScmCode(0x04B8).i(me).i(6).out(0).out(1).out(2), smg, 3) || smg[0] <= 0 || smg[1] <= 0) return;   // GET_CHAR_WEAPON_IN_SLOT (1-based)
+        if (current != smg[0]) stored = current, scm_run(ScmCode(0x01B9).i(me).i(smg[0]));   // SET_CURRENT_CHAR_WEAPON
+    } else if (stored >= 0) {
+        int32_t smg[3] = {};
+        if (scm_run(ScmCode(0x04B8).i(me).i(6).out(0).out(1).out(2), smg, 3) && current == smg[0])
+            scm_run(ScmCode(0x01B9).i(me).i(stored));
+        stored = -1;
+    }
+}
+
 extern "C" void __cdecl coop_frame() {
     // VC:MP's area update runs under the Steam exe as well, where every game
     // command below would jump into 1.0 addresses; and before HELLO there is no
@@ -3426,7 +3460,9 @@ extern "C" void __cdecl coop_frame() {
     ambient_frame();
     standins_frame();
     radio_frame();
-    garages_frame();
+    driveby_frame();
+    announce_watch_frame();
+    client_garages_frame();
     wanted_frame();
     log_vehicle_anim_clears();
     // A script area (an interior) must hold for the whole frame: the models of
@@ -3454,6 +3490,7 @@ extern "C" void __cdecl coop_frame() {
     // from the script's address plus m_nIp, so one shared buffer would fold
     // every marker into one, and a moving one would recreate them every frame.
     frame_timing();
+    hold_cutscene_widescreen(cutscene_on);
     blips_frame();
     static uint8_t code[MAX_MARKERS][22], script[0x88];
     LONG n = marker_count;
@@ -3583,164 +3620,6 @@ uint16_t server_id_of_vehicle_guarded(int32_t h) {   // plain frame for __try
     }
 }
 
-// ---- M7 S3: ambient peds synced (AMBIENT_PED*, plugin ambient_peds.cpp) ------
-// Every ped GTA generates here (marked 0xFFFF by the ped creation hook, not a
-// script ped, a traffic driver or a puppet) is offered to the server. Accepted,
-// it is ours: GTA's AI runs it and we report its state 4 times a second.
-// Refused (area full), it is deleted. Peds another client owns are puppets
-// here: script peds (CREATE_CHAR, so GTA's population never culls them) with
-// their threat search off, walked or run to the owner's reported position by
-// goto objectives, teleported when more than 3 u off. Health they lose here is
-// sent to the owner. When the server moves ownership, a puppet becomes an AI
-// ped (MARK_CHAR_AS_NO_LONGER_NEEDED: SP CleanUpThisPed gives it a wander
-// path) and an AI ped we lose is replaced by a puppet (ponytail: delete and
-// recreate at the same spot, its animation restarts; there is no command that
-// makes a random ped a script ped again). Everything goes through the game's
-// command handlers; the only fields read are CEntity's model (+0x5C) and
-// VC:MP's id (+0x36A), both used the same way above.
-struct AmbPed {
-    int32_t handle = -1;     // the local ped, -1 = none yet (model loading, or recreate)
-    int32_t model = 0;
-    bool owner = false;
-    bool removed = false;    // tombstone, so an older SET arriving late cannot bring it back
-    uint32_t seq = 0;        // the newest server message applied
-    float xyz[3] = {}, heading = 0;   // the owner's last reported state
-    int32_t health = 100;
-    uint8_t flags = 0;       // 1 dead, 2 in a car
-    float speed = 0;         // u/s between the last two reports
-    float vel[2] = {};       // the same as a velocity (x, y)
-    DWORD state_at = 0, removed_at = 0;
-    int32_t last_health = -1;          // puppet: health last applied or seen
-    bool dead_reported = false;
-    float last_pos[3] = {};            // owner: where it was last seen alive
-    bool going = false;                // puppet: a goto objective is set, to goto_xyz
-    float goto_xyz[3] = {};
-};
-std::map<uint32_t, AmbPed> amb_peds;
-struct OfferedPed { DWORD sent; int32_t model; float xyz[3]; };
-std::map<int32_t, OfferedPed> offered_peds;   // local handle -> offer
-
-void read_state(AmbPed& e, const uint8_t* s) {   // f32 x, y, z, heading, i32 health, u8 flags
-    float xyz[3];
-    std::memcpy(xyz, s, 12);
-    const DWORD now = GetTickCount();
-    if (e.state_at && now > e.state_at) {
-        const float dx = xyz[0] - e.xyz[0], dy = xyz[1] - e.xyz[1], dt = float(now - e.state_at) / 1000.0f;
-        e.speed = std::sqrt(dx * dx + dy * dy) / dt;
-        if (e.speed > 12.0f) e.speed = 0, e.vel[0] = e.vel[1] = 0;   // a jump (warp, respawn), not a walk
-        else e.vel[0] = dx / dt, e.vel[1] = dy / dt;
-    }
-    e.state_at = now;
-    std::memcpy(e.xyz, xyz, 12);
-    std::memcpy(&e.heading, s + 12, 4);
-    std::memcpy(&e.health, s + 16, 4);
-    e.flags = s[20];
-}
-
-void delete_char(int32_t h) { scm_run(ScmCode(0x009B).i(h)); }   // DELETE_CHAR
-
-void on_ambient_ped_ack(const uint8_t* p, uint32_t n) {
-    if (n < 8) return;
-    int32_t h;
-    uint32_t key;
-    std::memcpy(&h, p, 4), std::memcpy(&key, p + 4, 4);
-    auto it = offered_peds.find(h);
-    const int32_t model = it != offered_peds.end() ? it->second.model : 0;
-    float offered_at[3] = {};
-    if (it != offered_peds.end()) std::memcpy(offered_at, it->second.xyz, 12), offered_peds.erase(it);
-    const bool exists = ped_command(0x056D, h) == 1;   // DOES_CHAR_EXIST
-    if (!key) {
-        if (exists) delete_char(h);
-        return;
-    }
-    // A ped gone or dead during the round trip keeps its handle: the owner branch
-    // then reports it gone (or its body) at the offer's spot, not at 0,0,0.
-    AmbPed& e = amb_peds[key];
-    e.handle = h;
-    e.model = model;
-    e.owner = true;
-    e.removed = false;
-    std::memcpy(e.xyz, offered_at, 12), std::memcpy(e.last_pos, offered_at, 12);
-    const PedRead r = exists ? read_ped(h) : PedRead();
-    if (r.ok && !r.dead) std::memcpy(e.xyz, r.xyz, 12), std::memcpy(e.last_pos, r.xyz, 12), e.heading = r.heading, e.health = r.health;
-    static int logged = 0;
-    if (logged < 30 && ++logged) {
-        char text[96];
-        std::snprintf(text, sizeof text, "ambient ped: local 0x%X is key %u, ours", unsigned(h), key);
-        log(text);
-    }
-}
-
-void on_ambient_ped_set(const uint8_t* p, uint32_t n) {   // u32 seq, u32 key, i32 model, u8 owner, state
-    if (n < 13 + 21) return;
-    uint32_t seq, key;
-    int32_t model;
-    std::memcpy(&seq, p, 4), std::memcpy(&key, p + 4, 4), std::memcpy(&model, p + 8, 4);
-    const bool owner = p[12] != 0;
-    AmbPed& e = amb_peds[key];
-    if (e.seq >= seq) return;   // older than what we have
-    e.seq = seq;
-    e.model = model;
-    e.removed = false;
-    read_state(e, p + 13);
-    if (owner && !e.owner && e.handle != -1) scm_run(ScmCode(0x01C2).i(e.handle));   // MARK_CHAR_AS_NO_LONGER_NEEDED: AI from now on
-    if (!owner && e.owner && e.handle != -1) delete_char(e.handle), e.handle = -1;   // a puppet replaces it next frame
-    if (owner != e.owner) {
-        static int logged = 0;
-        if (logged < 50 && ++logged) {
-            char text[96];
-            std::snprintf(text, sizeof text, "ambient ped: key %u %s (model %d)", key, owner ? "is ours now" : "is a puppet now", model);
-            log(text);
-        }
-    }
-    e.owner = owner;
-    e.going = false;
-}
-
-void on_ambient_ped_states(const uint8_t* p, uint32_t n) {   // u32 seq, u8 count, per ped u32 key + state
-    if (n < 5 || n != 5 + p[4] * 25u) return;
-    uint32_t seq;
-    std::memcpy(&seq, p, 4);
-    for (int i = 0; i < p[4]; ++i) {
-        const uint8_t* s = p + 5 + i * 25;
-        uint32_t key;
-        std::memcpy(&key, s, 4);
-        auto it = amb_peds.find(key);
-        if (it == amb_peds.end() || it->second.removed || it->second.owner || it->second.seq >= seq) continue;
-        it->second.seq = seq;
-        read_state(it->second, s + 4);
-    }
-}
-
-void on_ambient_ped_remove(const uint8_t* p, uint32_t n) {
-    if (n < 8) return;
-    uint32_t seq, key;
-    std::memcpy(&seq, p, 4), std::memcpy(&key, p + 4, 4);
-    AmbPed& e = amb_peds[key];
-    if (e.seq >= seq) return;
-    e.seq = seq;
-    if (e.handle != -1) delete_char(e.handle);
-    e.handle = -1;
-    e.removed = true;
-    e.removed_at = GetTickCount();
-}
-
-void on_ambient_ped_damage(const uint8_t* p, uint32_t n) {   // we own these: u8 count, per ped u32 key, i32 damage, u8 dead
-    if (n < 1 || n != 1 + p[0] * 9u) return;
-    for (int i = 0; i < p[0]; ++i) {
-        const uint8_t* s = p + 1 + i * 9;
-        uint32_t key;
-        int32_t damage;
-        std::memcpy(&key, s, 4), std::memcpy(&damage, s + 4, 4);
-        auto it = amb_peds.find(key);
-        if (it == amb_peds.end() || !it->second.owner || it->second.handle == -1) continue;
-        const PedRead r = read_ped(it->second.handle);
-        if (!r.ok || r.dead) continue;
-        const int32_t health = s[8] ? 0 : r.health - damage;
-        set_health(it->second.handle, health > 0 ? health : 0);
-    }
-}
-
 // Handles of the ped pool's peds marked 0xFFFF, with their model.
 void marked_peds_guarded(int32_t* handles, int16_t* models, int& count, int max) {   // plain frame for __try
     count = 0;
@@ -3786,190 +3665,6 @@ void remote_player_peds_guarded(int32_t* peds, uint16_t* ids, int& count, int ma
         }
     } __except (EXCEPTION_EXECUTE_HANDLER) {
         count = 0;
-    }
-}
-
-// A puppet for `e` at its reported spot, once its model is loaded. False while waiting.
-bool make_puppet(uint32_t key, AmbPed& e) {
-    bool loaded = false;
-    if (!scm_run(ScmCode(0x0248).i(e.model), nullptr, 0, &loaded)) return false;   // HAS_MODEL_LOADED
-    if (!loaded) {
-        scm_run(ScmCode(0x0247).i(e.model));   // REQUEST_MODEL (again each frame is harmless)
-        return false;
-    }
-    int32_t h = -1;
-    // CREATE_CHAR adds the centre-to-base distance; the reported z is the centre.
-    // ponytail: ped type 4 (civilian male) for every model; the model's own type is
-    // in CPedModelInfo, which only a hardcoded address reaches. Cops are not synced.
-    if (!scm_run(ScmCode(0x009A).i(4).i(e.model).f(e.xyz[0]).f(e.xyz[1]).f(e.xyz[2] - 1.0f).out(0), &h, 1) || h == -1) return false;
-    mark_script_ped(h);
-    scm_run(ScmCode(0x0249).i(e.model));            // MARK_MODEL_AS_NO_LONGER_NEEDED
-    scm_run(ScmCode(0x0173).i(h).f(e.heading));     // SET_CHAR_HEADING
-    e.handle = h;
-    e.going = false;
-    e.dead_reported = false;
-    if (e.owner) {
-        scm_run(ScmCode(0x01C2).i(h));   // MARK_CHAR_AS_NO_LONGER_NEEDED
-    } else {
-        scm_run(ScmCode(0x01ED).i(h));   // CLEAR_CHAR_THREAT_SEARCH: a puppet does not react on its own
-        if (e.health > 0 && e.health < 100) set_health(h, e.health);
-    }
-    e.last_health = e.health;
-    static int logged = 0;
-    if (logged < 30 && ++logged) {
-        char text[112];
-        std::snprintf(text, sizeof text, "ambient ped: key %u created here as 0x%X (model %d, %s)", key, unsigned(h), e.model,
-                      e.owner ? "ours" : "puppet");
-        log(text);
-    }
-    return true;
-}
-
-// Steers a puppet to the owner's last reported state; collects the damage it took here.
-void steer_puppet(uint32_t key, AmbPed& e, std::string& damage, int& n_damage) {
-    const PedRead r = read_ped(e.handle);
-    if (!r.ok) {
-        if (ped_command(0x056D, e.handle) != 1) e.handle = -1;   // DOES_CHAR_EXIST: gone (it should not be); make it again
-        return;
-    }
-    const int32_t seen = r.dead ? 0 : r.health;
-    if (e.last_health >= 0 && (seen < e.last_health || (r.dead && !e.dead_reported)) && n_damage < 255) {
-        const int32_t lost = e.last_health - seen;
-        const uint8_t dead = r.dead;
-        append(damage, &key, 4), append(damage, &lost, 4), append(damage, &dead, 1);
-        ++n_damage;
-    }
-    e.last_health = seen;
-    if (r.dead) {
-        e.dead_reported = true;
-        return;
-    }
-    if (e.flags & 1) {
-        set_health(e.handle, 0);
-        e.last_health = 0, e.dead_reported = true;
-        return;
-    }
-    if (e.health > 0 && e.health != r.health) set_health(e.handle, e.health), e.last_health = e.health;
-    if (e.flags & 2 || r.in_car) return;   // ponytail: a ped in a car is not followed
-    steer_to(e.handle, r, e.xyz, e.vel, e.speed, e.state_at, e.heading, e.going, e.goto_xyz);
-}
-
-bool tracked_ped(int32_t h, int32_t player) {
-    if (h == player || offered_peds.count(h)) return true;
-    for (const auto& [key, e] : amb_peds)
-        if (e.handle == h) return true;
-    for (const CreatedPed& ped : created_peds)
-        if (ped.handle == h) return true;
-    for (const auto& [id, driver] : ambient_drivers)
-        if (driver == h) return true;
-    return false;
-}
-
-void amb_peds_counts(int& owned, int& puppets, int& waiting) {
-    owned = puppets = waiting = 0;
-    for (const auto& [key, e] : amb_peds)
-        if (!e.removed) ++(e.handle == -1 ? waiting : e.owner ? owned : puppets);
-}
-
-void ambient_peds_frame() {   // every 250 ms while ambient is on
-    static DWORD next = 0;
-    if (GetTickCount() < next) return;
-    next = GetTickCount() + 250;
-    const DWORD now = GetTickCount();
-    std::string states(1, '\0'), damage(1, '\0');
-    int n_states = 0, n_damage = 0, made = 0;
-    for (auto it = amb_peds.begin(); it != amb_peds.end();) {
-        const uint32_t key = it->first;
-        AmbPed& e = it->second;
-        if (e.removed) {
-            it = now - e.removed_at > 30000 ? amb_peds.erase(it) : std::next(it);
-            continue;
-        }
-        if (e.handle == -1) {
-            if (!e.owner && (e.flags & 1)) {   // a dead ped we never had: no body here
-                ++it;
-                continue;
-            }
-            if (made >= 4 || !make_puppet(key, e) || (++made, !e.owner)) {
-                ++it;
-                continue;
-            }
-        }
-        if (!e.owner) {
-            steer_puppet(key, e, damage, n_damage);
-            ++it;
-            continue;
-        }
-        uint8_t flags = 0;
-        PedRead r;
-        if (ped_command(0x056D, e.handle) != 1) {   // DOES_CHAR_EXIST: GTA removed it
-            flags = 4;
-        } else {
-            r = read_ped(e.handle);
-            if (!r.ok) {
-                ++it;
-                continue;
-            }
-            flags = r.dead ? 1 : r.in_car ? 2 : 0;
-            if (!r.dead) std::memcpy(e.last_pos, r.xyz, 12);
-            if (r.dead && !e.dead_reported) {
-                // What SP's CPed::SetDead drops for a random ped (SP CreateDeadPedWeaponPickups /
-                // CreateDeadPedMoney; its m_nPedMoney is random % 25, 23 meaning 400): GTA's own
-                // pickups do not appear under VC:MP, so the server makes them (2026-09-26: "peds
-                // never drop money"). Key 0x40000000 | key: an ambient ped, any owner may send it.
-                e.dead_reported = true;
-                int32_t money = std::rand() % 25;
-                if (money == 23) money = 400;
-                ped_drop_for(e.handle, 0x40000000u | key, nullptr, money, e.model <= 6);
-            }
-        }
-        if (n_states < 150) {
-            const int32_t health = r.dead ? 0 : r.health;
-            // read_ped reads no position for a dead ped: a body reported at 0,0,0 had
-            // no player near on the server, which removed it from every game, the
-            // owner's too (2026-09-29, "killed peds vanish at once").
-            append(states, &key, 4), append(states, r.dead ? e.last_pos : r.xyz, 12), append(states, &r.heading, 4), append(states, &health, 4);
-            append(states, &flags, 1);
-            ++n_states;
-        }
-        if (flags & 4) e.removed = true, e.removed_at = now, e.handle = -1;
-        ++it;
-    }
-    if (n_states) states[0] = char(n_states), send_message(coop_protocol::AMBIENT_PED_STATES, states);
-    if (n_damage) damage[0] = char(n_damage), send_message(coop_protocol::AMBIENT_PED_DAMAGE, damage);
-    // Offer what GTA generated since, a few per frame.
-    for (auto it = offered_peds.begin(); it != offered_peds.end();)   // no ack in 5 s: may be offered again
-        it = now - it->second.sent > 5000 ? offered_peds.erase(it) : std::next(it);
-    // A follower generates only for a pursuit (set_generation): its new peds but
-    // the foot cops (models 1..6) are deleted at once, as its new cars are.
-    if (!coop_leader && !generating) return;
-    int32_t handles[160];
-    int16_t models[160];
-    int count;
-    marked_peds_guarded(handles, models, count, 160);
-    const int32_t player = player_char();
-    int offers = 0;
-    for (int k = 0; k < count && offers < 3; ++k) {
-        const int32_t h = handles[k];
-        if (models[k] < 7 || tracked_ped(h, player)) continue;   // 1..6: cops and the other services (S4)
-        const PedRead r = read_ped(h);
-        if (!coop_leader) {
-            // ponytail: CPopulation refills to its cap every frame, so a wanted
-            // follower churns through create/delete; lower its ped cap if that costs frames.
-            if (r.ok && !r.in_car) {
-                delete_char(h);
-                static int logged = 0;
-                if (logged < 10 && ++logged) log(("ambient ped: follower's own ped (model " + std::to_string(models[k]) + ") deleted").c_str());
-            }
-            continue;
-        }
-        if (!r.ok || r.dead || r.in_car) continue;
-        std::string msg;
-        const int32_t model = models[k];
-        append(msg, &h, 4), append(msg, &model, 4), append(msg, r.xyz, 12), append(msg, &r.heading, 4);
-        send_message(coop_protocol::AMBIENT_PED, msg);
-        offered_peds[h] = {now, model, {r.xyz[0], r.xyz[1], r.xyz[2]}};
-        ++offers;
     }
 }
 
@@ -4473,6 +4168,54 @@ int32_t blip_create(const BlipRec& r, int32_t entity) {
     return h;
 }
 
+// Blip colours "random" (2026-10-05, LAWYER2/GENERL3: some magenta, some yellow,
+// others any colour). Measurement: the colour this game holds for each coop blip
+// (sRadarTrace m_nColor, +0 [SP field order; m_eBlipType at +4 is confirmed]),
+// against the RGBA blip_style set. -1 if the handle is stale or unreadable.
+int64_t blip_colour_guarded(int32_t blip) {   // plain frame for __try
+    __try {
+        auto cmp = reinterpret_cast<const uint8_t*>(RADAR_IN_USE_CMP);
+        const int32_t index = blip & 0xFFFF;
+        if (cmp[0] != 0x80 || cmp[1] != 0xBD || index >= NUM_RADAR_BLIPS) return -1;
+        uint32_t disp;
+        std::memcpy(&disp, cmp + 2, 4);
+        auto trace = reinterpret_cast<const uint8_t*>(uintptr_t(disp - RADAR_TRACE_IN_USE)) + index * RADAR_TRACE_SIZE;
+        if (!trace[RADAR_TRACE_IN_USE] || *reinterpret_cast<const uint16_t*>(trace + RADAR_TRACE_BLIP_INDEX) != uint16_t(uint32_t(blip) >> 16))
+            return -1;
+        uint32_t c;
+        std::memcpy(&c, trace, 4);
+        return c;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return -1;
+    }
+}
+
+// Every in-use slot of this game's blip table: slot, type, m_nColor, entity handle,
+// m_BlipIndex. 0 if unreadable. (Blips on cars and on peds in cars drew in wrong
+// colours while ours held the right RGBA, 2026-10-05: is another blip there?)
+int read_blip_slots_guarded(uint32_t (*out)[5], int max) {   // plain frame for __try
+    int n = 0;
+    __try {
+        auto cmp = reinterpret_cast<const uint8_t*>(RADAR_IN_USE_CMP);
+        if (cmp[0] != 0x80 || cmp[1] != 0xBD) return 0;
+        uint32_t disp;
+        std::memcpy(&disp, cmp + 2, 4);
+        auto trace0 = reinterpret_cast<const uint8_t*>(uintptr_t(disp - RADAR_TRACE_IN_USE));
+        for (int i = 0; i < NUM_RADAR_BLIPS && n < max; ++i) {
+            auto t = trace0 + i * RADAR_TRACE_SIZE;
+            if (!t[RADAR_TRACE_IN_USE]) continue;
+            out[n][0] = uint32_t(i);
+            std::memcpy(&out[n][1], t + RADAR_TRACE_BLIP_TYPE, 4);
+            std::memcpy(&out[n][2], t, 4);
+            std::memcpy(&out[n][3], t + RADAR_TRACE_ENTITY_HANDLE, 4);
+            out[n][4] = *reinterpret_cast<const uint16_t*>(t + RADAR_TRACE_BLIP_INDEX);
+            ++n;
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    }
+    return n;
+}
+
 void blips_frame() {
     static DWORD next = 0;
     if (!blips_dirty && GetTickCount() < next) return;
@@ -4504,6 +4247,42 @@ void blips_frame() {
         if (seen.count(it->first)) ++it;
         else scm_run(ScmCode(0x0164).i(it->second.handle)), it = local_blips.erase(it);
     blip_arrows = arrows;
+    {   // the game's whole blip table, when its make-up changes (at most 60 dumps)
+        static std::string last;
+        static int dumps = 0;
+        uint32_t slots[NUM_RADAR_BLIPS][5];
+        const int n = dumps < 60 ? read_blip_slots_guarded(slots, NUM_RADAR_BLIPS) : 0;
+        std::string line;
+        for (int i = 0; i < n; ++i) {
+            const uint32_t handle = slots[i][0] | slots[i][4] << 16;
+            bool ours = false;
+            for (const auto& [id, lb] : local_blips) ours |= uint32_t(lb.handle) == handle;
+            char item[64];
+            std::snprintf(item, sizeof item, " %u:t%u:%08X:e%X%s", slots[i][0], slots[i][1], slots[i][2], slots[i][3], ours ? "" : ":FOREIGN");
+            line += item;
+        }
+        if (n && line != last) {
+            last = line, ++dumps;
+            for (size_t at = 0; at < line.size(); at += 900) log(("blip table:" + line.substr(at, 900)).c_str());
+        }
+    }
+    static DWORD next_colour_check = 0;
+    static std::set<uint32_t> colour_logged;
+    if (GetTickCount() >= next_colour_check) {
+        next_colour_check = GetTickCount() + 2000;
+        for (auto& [id, lb] : local_blips) {
+            const int64_t held = blip_colour_guarded(lb.handle);
+            const uint32_t want = blip_rgba(lb.r.colour, lb.r.bits & 2);
+            if (held < 0 || uint32_t(held) == want) continue;
+            if (colour_logged.insert(id).second && colour_logged.size() <= 40) {
+                char text[160];
+                std::snprintf(text, sizeof text, "blips: blip %u (kind %u, colour %u, entity %d, handle 0x%X) holds colour 0x%08X, not 0x%08X; set again",
+                              id, unsigned(lb.r.kind), unsigned(lb.r.colour), int(lb.entity), unsigned(lb.handle), unsigned(uint32_t(held)), want);
+                log(text);
+            }
+            blip_style(lb.handle, lb.r, lb.entity >= 0);
+        }
+    }
     static size_t logged_n = SIZE_MAX;
     static int logged_e = -1, lines = 0;
     if ((local_blips.size() != logged_n || on_entities != logged_e) && lines < 200) {
@@ -4592,6 +4371,11 @@ void standins_frame() {   // twice a second: swap back, and the leader reports i
         int32_t pos[3] = {};
         const bool alive = scm_run(ScmCode(0x0119).i(it->second), nullptr, 0, &dead) && !dead &&
                            scm_run(ScmCode(0x00AA).i(it->second).out(0).out(1).out(2), pos, 3);   // GET_CAR_COORDINATES
+        if (alive) {
+            float at[3];
+            std::memcpy(at, pos, 12);
+            standin_hold(it->second, at);
+        }
         const uint16_t id = uint16_t(it->first - VEHICLE_HANDLE_BASE);
         const uint8_t flags = alive ? 0 : 1;
         append(out, &id, 2), append(out, pos, 12), append(out, &flags, 1);
@@ -4620,133 +4404,73 @@ bool run_command_warp_unhooked(uint8_t* script, const uint8_t* code, bool unhook
     return ran;
 }
 
-void exec(const uint8_t* p, uint32_t size) {
-    if (size < 7 || !is_gta_10()) return;
-    uint32_t request;
-    uint16_t opcode;
-    std::memcpy(&request, p, 4);
-    std::memcpy(&opcode, p + 4, 2);
-    uint8_t count = p[6];
-    std::vector<uint8_t> code(p + 4, p + 6);
-    std::vector<uint32_t> outs;
-    int32_t first_value = 0;   // for the log
-    int32_t on_standin = -1;   // the server handle of a vehicle argument that is our stand-in
-    uint32_t subject_key = 0;   // argument 0's shadow key (a script ped's), if it is one
-    int32_t kill_target = -2;   // ARG_NEAREST_PLAYER: the player id it chose (-2: none in this command)
-    auto add = [&](const void* v, size_t n) { code.insert(code.end(), static_cast<const uint8_t*>(v), static_cast<const uint8_t*>(v) + n); };
-    size_t at = 7;
-    for (uint8_t i = 0; i < count; ++i) {
-        if (at >= size) return;
-        uint8_t kind = p[at++];
-        uint32_t key = 0;
-        int32_t value = 0;
-        if (kind == coop_protocol::ARG_TEXT) {
-            if (at + 8 > size) return;
-            if (opcode == 0x044D)   // LOAD_SPLASH_SCREEN: lowercase, as the command does
-                for (int k = 0; k < 8; ++k) story_splash[k] = char(std::tolower(p[at + k]));
-            add(p + at, 8);
-            at += 8;
-            continue;
-        }
-        size_t need = kind == coop_protocol::ARG_SHADOW ? 8 : kind == coop_protocol::ARG_VEHICLE ? 20 : 4;
-        if (at + need > size) return;
-        if (kind == coop_protocol::ARG_VALUE) {
-            std::memcpy(&value, p + at, 4);
-            if (i == 0) first_value = value;
-            if (opcode == 0x03CB && i < 3) std::memcpy(&scene_at[i], p + at, 4);   // LOAD_SCENE's point
-        } else if (kind == coop_protocol::ARG_NEAREST_PLAYER) {
-            // A kill order's target: the player nearest the ped (argument 0), ours or
-            // a remote one streamed in here. Only the leader gets these (AI orders).
-            int32_t id = -1;
-            value = i > 0 ? nearest_player(first_value, id) : -1;
-            if (value == -1) value = player_char(), id = coop_my_id;
-            kill_target = id;
-        } else if (kind == coop_protocol::ARG_PLAYER) {
-            // Argument 0 is the command's subject: our own player. A later one is a
-            // ped's target (follow, face, kill, enter its car): the leader's ped, so
-            // every client's copy of a script ped acts on the same player (2026-09-28:
-            // two Mercedes in THE PARTY, two Lances in LAWYER2, one following each player).
-            int32_t leader_id;
-            std::memcpy(&leader_id, p + at, 4);
-            const int32_t target = i > 0 && leader_id >= 0 ? player_ped_guarded(uint16_t(leader_id)) : -1;
-            value = target != -1 ? target : player_char();
-            if (i == 0) first_value = value;
-        } else if (kind == coop_protocol::ARG_VEHICLE) {
-            int32_t server_handle, model;
-            float xyz[3], dist = 0;
-            std::memcpy(&server_handle, p + at, 4);
-            std::memcpy(&model, p + at + 4, 4);
-            std::memcpy(xyz, p + at + 8, 12);
-            value = find_vehicle_guarded(model, xyz[0], xyz[1], xyz[2], dist, server_handle);
-            if (const int32_t s = standin_of(server_handle); s >= 0) value = s, dist = 0, on_standin = server_handle;
-            else if (value < 0 && (opcode == 0x0129 || opcode == 0x01C8 || opcode == 0x0560 || opcode == 0x0561))
-                value = make_standin(server_handle, model, xyz);
-            static std::map<int32_t, int32_t> seen;   // server handle -> last outcome, for the log
-            auto last = seen.find(server_handle);
-            if (last == seen.end() || last->second != value) {
-                char text[240];
-                if (value < 0) {
-                    const int32_t id = server_handle - VEHICLE_HANDLE_BASE;
-                    VehiclePoolStats st = vehicle_pool_stats_guarded(model, xyz[0], xyz[1], xyz[2]);
-                    if (st.same_model == 0) {
-                        std::snprintf(text, sizeof text,
-                                      "exec %04X: server vehicle 0x%X (id %d, model %d at %.0f %.0f %.0f) -> not found, no vehicle of model %d in pool (%d live)",
-                                      opcode, server_handle, id, model, xyz[0], xyz[1], xyz[2], model, st.total_live);
-                    } else {
-                        std::snprintf(text, sizeof text,
-                                      "exec %04X: server vehicle 0x%X (id %d, model %d at %.0f %.0f %.0f) -> not found, %d of model %d in pool, nearest 0x%X at %.0f %.0f %.0f (%.1f units), %d live",
-                                      opcode, server_handle, id, model, xyz[0], xyz[1], xyz[2], st.same_model, model,
-                                      st.nearest_handle, st.nearest_pos[0], st.nearest_pos[1], st.nearest_pos[2],
-                                      std::sqrt(st.nearest_dist_sq), st.total_live);
-                    }
-                } else {
-                    std::snprintf(text, sizeof text,
-                                  "exec %04X: server vehicle 0x%X (model %d at %.0f %.0f %.0f) -> client vehicle 0x%X, %.1f units",
-                                  opcode, server_handle, model, xyz[0], xyz[1], xyz[2], value, std::sqrt(dist));
-                }
-                log(text);
-                seen[server_handle] = value;
+// EXEC's ARG_VEHICLE (the core's Game::resolve_vehicle): the car VC:MP gave us
+// for that server vehicle, else our nearest of the model; our stand-in for it;
+// for a command that seats an AI ped, a new stand-in there.
+int32_t resolve_server_vehicle(uint16_t opcode, int32_t server_handle, int32_t model, const float* xyz, bool* on_standin) {
+    float dist = 0;
+    int32_t value = find_vehicle_guarded(model, xyz[0], xyz[1], xyz[2], dist, server_handle);
+    if (const int32_t s = standin_of(server_handle); s >= 0) value = s, dist = 0, *on_standin = true;
+    else if (value < 0 && (opcode == 0x0129 || opcode == 0x01C8 || opcode == 0x0560 || opcode == 0x0561))
+        value = make_standin(server_handle, model, xyz);
+    static std::map<int32_t, int32_t> seen;   // server handle -> last outcome, for the log
+    auto last = seen.find(server_handle);
+    if (last == seen.end() || last->second != value) {
+        char text[240];
+        if (value < 0) {
+            const int32_t id = server_handle - VEHICLE_HANDLE_BASE;
+            VehiclePoolStats st = vehicle_pool_stats_guarded(model, xyz[0], xyz[1], xyz[2]);
+            if (st.same_model == 0) {
+                std::snprintf(text, sizeof text,
+                              "exec %04X: server vehicle 0x%X (id %d, model %d at %.0f %.0f %.0f) -> not found, no vehicle of model %d in pool (%d live)",
+                              opcode, server_handle, id, model, xyz[0], xyz[1], xyz[2], model, st.total_live);
+            } else {
+                std::snprintf(text, sizeof text,
+                              "exec %04X: server vehicle 0x%X (id %d, model %d at %.0f %.0f %.0f) -> not found, %d of model %d in pool, nearest 0x%X at %.0f %.0f %.0f (%.1f units), %d live",
+                              opcode, server_handle, id, model, xyz[0], xyz[1], xyz[2], st.same_model, model,
+                              st.nearest_handle, st.nearest_pos[0], st.nearest_pos[1], st.nearest_pos[2],
+                              std::sqrt(st.nearest_dist_sq), st.total_live);
             }
-            if (value < 0) return;   // no reply: the server falls back after its timeout
-        } else if (kind == coop_protocol::ARG_SHADOW) {
-            std::memcpy(&key, p + at, 4);
-            std::memcpy(&value, p + at + 4, 4);
-            if (auto s = shadow.find(key); s != shadow.end()) value = s->second;
-            if (i == 0) first_value = value, subject_key = key;   // the log shows which ped a ped command hit
-        } else if (kind == coop_protocol::ARG_OUT) {
-            if (outs.size() >= 16) return;   // locals 0..15 fit the 0x88-byte script
-            std::memcpy(&key, p + at, 4);
-            uint8_t local[3] = {3, uint8_t(outs.size()), 0};   // ARGUMENT_LOCALVAR, u16 index
-            add(local, 3);
-            outs.push_back(key);
-            at += 4;
-            continue;
         } else {
-            return;
+            std::snprintf(text, sizeof text,
+                          "exec %04X: server vehicle 0x%X (model %d at %.0f %.0f %.0f) -> client vehicle 0x%X, %.1f units",
+                          opcode, server_handle, model, xyz[0], xyz[1], xyz[2], value, std::sqrt(dist));
         }
-        // SET_PLAYER_AS_LEADER char player: the group follows the leader's ped on
-        // every client (SET_CHAR_AS_LEADER char char), as ARG_PLAYER targets do.
-        if (opcode == 0x01DF && i == 1 && !coop_leader && coop_leader_id >= 0)
-            if (const int32_t ped = player_ped_guarded(uint16_t(coop_leader_id)); ped != -1) value = ped, code[0] = 0xDE;
-        at += need;
-        code.push_back(1);   // ARGUMENT_INT32 (floats travel as their bits)
-        add(&value, 4);
+        log(text);
+        seen[server_handle] = value;
     }
-    code.resize(code.size() + 16, 0);
+    return value;
+}
+
+void exec(const uint8_t* p, uint32_t size) {
+    if (!is_gta_10()) return;
+    ExecCall c;
+    if (!exec_prepare(p, size, c)) return;   // no reply: the server falls back after its timeout
+    const uint16_t opcode = c.opcode;
+    const int32_t first_value = c.first_value;
+    if (opcode == 0x044D || opcode == 0x03CB) {
+        const std::vector<ExecArgRef> args = exec_args(std::vector<uint8_t>(p, p + size));
+        for (size_t i = 0; i < args.size(); ++i) {
+            if (opcode == 0x044D && args[i].kind == coop_protocol::ARG_TEXT)   // LOAD_SPLASH_SCREEN: lowercase, as the command does
+                for (int k = 0; k < 8; ++k) story_splash[k] = char(std::tolower(p[args[i].at + k]));
+            if (opcode == 0x03CB && i < 3 && args[i].kind == coop_protocol::ARG_VALUE)   // LOAD_SCENE's point
+                std::memcpy(&scene_at[i], p + args[i].at, 4);
+        }
+    }
 
     uint8_t script[0x88] = {};
     std::memcpy(script + 8, "coop", 5);
     script[0x83] = 1;   // m_bDeatharrestEnabled, as CRunningScript::Init
-    const bool ran = run_command_warp_unhooked(script, code.data(), opcode == 0x036A);
-    if (ran) {
-        int32_t made = -1;
-        if (creates_ped(opcode) && !outs.empty()) std::memcpy(&made, script + 0x30, 4), mark_script_ped(made);
-        exec_bookkeeping(p, size, opcode, subject_key, outs, made, kill_target, code);
+    const bool ran = run_command_warp_unhooked(script, c.code.data(), opcode == 0x036A);
+    if (ran && creates_ped(opcode) && !c.outs.empty()) {
+        int32_t made;
+        std::memcpy(&made, script + 0x30, 4);
+        mark_script_ped(made);
     }
-    if (ran && on_standin != -1 && CAR_AI.count(opcode)) {   // for the swap back: this payload, without its reply
+    if (ran && c.on_standin != -1 && CAR_AI.count(opcode)) {   // for the swap back: this payload, without its reply
         std::vector<uint8_t> copy(p, p + size);
         std::memset(copy.data(), 0, 4);
-        standin_ai[on_standin][opcode] = std::move(copy);
+        standin_ai[c.on_standin][opcode] = std::move(copy);
     }
     if (ran && !script[0x79] && (opcode == 0x0248 || opcode == 0x023D)) {
         // A requested model back at "not loaded" (load state 0 with the
@@ -4812,6 +4536,7 @@ void exec(const uint8_t* p, uint32_t size) {
     // on again when it is cleared. CHud::m_HideRadar is written by the game's
     // own command handler, so no address of ours can go stale.
     if (ran && opcode == 0x0581) script_radar = first_value;                       // DISPLAY_RADAR
+    if (ran && (opcode == 0x057D || opcode == 0x041E)) announce_watch_until = GetTickCount() + 10000;   // PLAY_ANNOUNCEMENT, SET_RADIO_CHANNEL: see announce_watch_frame
     if (ran && (opcode == 0x02E7 || opcode == 0x02EA)) {
         cutscene_on = opcode == 0x02E7;
         uint8_t code[8] = {0x81, 0x05, 0x04, uint8_t(opcode == 0x02EA && script_radar != 0)};   // DISPLAY_RADAR 0 / the script's
@@ -4867,17 +4592,9 @@ void exec(const uint8_t* p, uint32_t size) {
         }
     }
 
-    std::string reply;
-    reply.append(reinterpret_cast<const char*>(&request), 4);
-    reply += char(script[0x79]);
-    reply += char(outs.size());
-    for (size_t i = 0; i < outs.size(); ++i) {
-        int32_t v;
-        std::memcpy(&v, script + 0x30 + 4 * i, 4);
-        shadow[outs[i]] = v;
-        reply.append(reinterpret_cast<const char*>(&v), 4);
-    }
-    if (request) send_message(coop_protocol::EXEC_RESULT, reply);
+    int32_t locals[16];
+    std::memcpy(locals, script + 0x30, sizeof locals);
+    exec_done(p, size, c, ran, script[0x79] != 0, locals);
 }
 
 // GTA's streaming budget (ms_memoryAvailable, 45 MB, set at 0x410799) is small
@@ -5131,8 +4848,24 @@ struct ClientGame : coop_core::Game {
     uint16_t server_id_of_vehicle(int32_t car) override { return server_id_of_vehicle_guarded(car); }
     int32_t vehicle_by_server_handle(int32_t server_handle) override { return vehicle_by_server_id_guarded(server_handle); }
     int32_t standin_server_handle(int32_t car) override { return ::standin_server_handle(car); }
+    int32_t resolve_vehicle(uint16_t opcode, int32_t server_handle, int32_t model, const float* xyz, bool* on_standin) override {
+        return resolve_server_vehicle(opcode, server_handle, model, xyz, on_standin);
+    }
     int32_t player_char() override { return ::player_char(); }
     int32_t player_ped(uint16_t id) override { return player_ped_guarded(id); }
+    int generated_peds(int32_t* handles, int16_t* models, int max) override {
+        int n = 0;
+        marked_peds_guarded(handles, models, n, max);
+        return n;
+    }
+    void mark_script_ped(int32_t ped) override { ::mark_script_ped(ped); }
+    int num_garages() override { return num_garages_guarded(); }
+    int respray_charged() override { return respray_charged_guarded(); }
+    bool traffic_driver(int32_t ped) override {
+        for (const auto& [id, driver] : ambient_drivers)
+            if (driver == ped) return true;
+        return false;
+    }
     int remote_player_peds(int32_t* peds, uint16_t* ids, int max) override {
         int n = 0;
         remote_player_peds_guarded(peds, ids, n, max);

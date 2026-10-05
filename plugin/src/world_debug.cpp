@@ -544,14 +544,35 @@ void World::debug_where(int32_t player) {
                                zone_name(spots[i].x, spots[i].y).c_str(), spots[i].d, compass(spots[i].x - px, spots[i].y - py));
 }
 
-// /warp: the contact points and the radar icons (safehouses, shops...), in
-// blip order. /warp N or /warp PLACE (part of the zone's name): the team there.
+// /warp: every place on the radar, numbered: the mission's blips (blipped pickups
+// included) first, then the contact points and radar icons (what they are, and the area).
+// /warp N or /warp PLACE (part of the description): the team there.
 void World::debug_warp(int32_t player, const std::string& arg) {
+    // CRadar's sprite ids (RADAR_SPRITE_*), as the icons show them.
+    static const char* const SPRITE[] = {"", "", "", "", "Avery", "Biker", "Cortez", "Diaz", "Kent Paul", "Ken Rosenberg",
+                                         "Phil", "Biker bar", "Boatyard", "Malibu", "Cuban", "Film studio", "Ammu-Nation",
+                                         "Haitian", "Hardware store", "Safehouse", "Strip club", "Ice cream factory",
+                                         "Kaufman Cabs", "Love Fist", "Print works", "Property for sale", "Sunshine Autos",
+                                         "Pay 'N' Spray", "Clothes shop", "Tommy", "Phone"};
+    static const char* const KIND[] = {"Mission marker", "Mission car", "Mission ped", "Mission object", "Mission pickup"};
     struct Place { float x, y, z; std::string name; };
-    std::vector<Place> places;
-    for (const auto& [h, b] : blips_)
-        if (b.kind == 0 && (b.contact || (b.sprite != 0 && !b.short_range)))
-            places.push_back({b.x, b.y, b.z, zone_name(b.x, b.y) + (b.contact ? " (contact)" : " (icon " + std::to_string(b.sprite) + ")")});
+    std::vector<Place> mission_places, places;
+    for (const auto& [h, b] : blips_) {
+        float x = b.x, y = b.y, z = b.z;
+        if (b.kind != 0 && !entity_pos(b.target, x, y, z)) continue;
+        const std::string where = " (" + zone_name(x, y) + ")";
+        if (b.sprite > 0 && b.sprite < int32_t(std::size(SPRITE)) && *SPRITE[b.sprite])
+            places.push_back({x, y, z, SPRITE[b.sprite] + std::string(b.contact ? " mission" : "") + where});
+        else if (b.contact)
+            places.push_back({x, y, z, "Mission start" + where});
+        else if (b.kind == 4) {   // a blipped pickup (GENERL3's Ruger): which one
+            auto pk = pickups_.find(b.target);
+            const int32_t w = pk != pickups_.end() ? weapon_for_model(pk->second.model) : 0;
+            mission_places.push_back({x, y, z, (w > 0 && w < 37 ? "Pickup, weapon " + std::to_string(w) : std::string("Pickup")) + where});
+        } else if (b.mission || b.kind != 0)
+            mission_places.push_back({x, y, z, KIND[std::clamp(b.kind, 0, 4)] + where});
+    }
+    places.insert(places.begin(), mission_places.begin(), mission_places.end());
     if (places.empty()) {
         vc_->SendClientMessage(player, 0xFF8080FF, "No places yet (the story sets them up: /startstory or /setup).");
         return;
@@ -564,7 +585,7 @@ void World::debug_warp(int32_t player, const std::string& arg) {
             line += (line.empty() ? "" : " | ") + item;
         }
         if (!line.empty()) vc_->SendClientMessage(player, 0xFFFF00FF, "%s", line.c_str());
-        vc_->SendClientMessage(player, 0xFFFF00FF, "/warp N or /warp PLACE brings the team there.");
+        vc_->SendClientMessage(player, 0xFFFF00FF, "/warp N or /warp WORDS (e.g. /warp avery) brings the team there.");
         return;
     }
     const Place* to = nullptr;

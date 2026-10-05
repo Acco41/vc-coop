@@ -55,6 +55,9 @@ public:
 
     bool call(scm::Thread& t, const scm::Instruction& ins);   // Vm::world
     void frame(uint32_t now_ms);                             // blips, spheres
+    // The script set the radio (SET_RADIO_CHANNEL) in the last 30 s: the station the next
+    // car the player gets into should play (main.cpp sets it on that car), else -1.
+    int32_t script_radio() const { return script_radio_at_ && now_ - script_radio_at_ < 30000 ? script_radio_ : -1; }
     void on_pickup_picked(int32_t pickup, int32_t player);
     void on_vehicle_explode(int32_t vehicle);
     void on_vehicle_respawn(int32_t vehicle);
@@ -101,6 +104,9 @@ public:
     void on_ped_damage(int32_t player, const uint8_t* payload, size_t size);     // PED_DAMAGE from a non-leader
     void on_ped_drop(int32_t player, const uint8_t* payload, size_t size);       // PED_DROP: a dead ped's weapons/money
     void mission_cleanup();   // MISSION_HAS_FINISHED; also the debug commands' mission end
+    // A debug command ended the mission thread before its own cleanup ran (/start, /startcutscene):
+    // the blips it made go too. SP has no blip cleanup; a script removes its own on its way out.
+    void drop_mission_blips();
     void clear_world();       // /restartstory, load: delete every server entity (the World is destroyed next)
     // /ped MODEL [kill|car|warp|enter]: a client ped 3 units in front of `player` that walks to
     // (or attacks) each client's own player; `car`: driving the nearest vehicle.
@@ -196,6 +202,7 @@ private:
         int32_t colour = 5, scale = 3, sprite = 0;
         int32_t index = -1;      // server blip index
         int32_t checkpoint = -1; // ground marker for coord/contact-point blips (kind 0)
+        bool mission = false;    // made by a mission thread (drop_mission_blips)
     };
     struct CarGen {
         float x, y, z, heading;
@@ -326,11 +333,14 @@ private:
         int32_t rate = 0;
         std::set<int32_t> touching;      // property pickups: players standing on it (help once per touch)
         int32_t id = -1;                 // server pickup id: after a load it no longer matches the handle
+        bool ammo_taken = false;         // its rounds went into the gun already in the slot (SP m_bWasAmmoCollected)
     };
     std::map<int32_t, Pickup> pickups_;              // pickup handle -> pickup
     std::array<int32_t, 0x800> pickup_gen_{};         // server pickup id -> generation in its handle (0 = unused yet)
     std::set<int32_t> collected_;                    // picked up, not yet reported to the script
     std::map<int32_t, bool> collect_held_;           // player -> collect button (Tab) held last frame
+    std::map<int32_t, int32_t> swap_pending_;        // player -> weapon pickup waiting for the collect button (PU_CF1)
+    int32_t swap_ok_ = 0;                            // the pickup handle the collect button just confirmed
     std::set<int32_t> collect_debug_;                // /collect: one simulated press per player
     int32_t create_pickup(int32_t model, int32_t type, int32_t quantity, float x, float y, float z,
                           const std::string& label = "", int32_t rate = 0);
@@ -339,6 +349,15 @@ private:
     void pickup_sound(int32_t player, uint32_t sound, uint32_t param);
     void update_pickups(uint32_t dt);
     std::set<int32_t> unneeded_cars_;                // server vehicle ids the script let go of
+    // A car whose position the server copies from the leader's game (a stand-in, or a story car
+    // nobody syncs): its speed from those positions, as VC:MP's own stays 0 (ROAD KILL, 2026-10-05).
+    struct FollowedCar { float x, y, z; uint32_t at; float speed; };
+    std::map<int32_t, FollowedCar> followed_cars_;
+    void follow_car(int32_t v, const float* xyz);
+    uint32_t script_radio_at_ = 0;                   // vm ms of the last SET_RADIO_CHANNEL, 0 = none
+    int32_t script_radio_ = -1;                      // its station, as the game keeps it (9 becomes 10)
+    int32_t rc_car_ = -1;                            // GIVE_REMOTE_CONTROLLED_MODEL_TO_PLAYER's vehicle (server id), -1 = none
+    float rc_back_[3] = {};                          // where the leader stood before it
     // CREATE_CAR cars. VC:MP respawns a wreck where it was created, which made
     // "destroy the trucks" missions endless: a script car that exploded is
     // deleted at its respawn and its handle stays dead (vehicle() = -1).
